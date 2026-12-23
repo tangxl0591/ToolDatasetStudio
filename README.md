@@ -12,8 +12,39 @@ Vue 前端已嵌入二进制，运行机器不需要安装 Node。
 ## 环境要求
 
 - 运行：Ubuntu 22.04 / 24.04（linux/amd64，含 VMware 虚拟机），无需 GPU/CUDA
-- 构建：Go 1.27.5+（与 `go.mod` 一致，Ubuntu 22.04 apt 里的 Go 太旧，不要用）、
-  Node 20+（含 npm）；仅构建时需要
+- 构建：Go 1.25+（与 `go.mod` 一致）、Node 20+（含 npm）；仅构建时需要。
+  Ubuntu 22.04 可直接用 apt 装官方源里的版本包（默认的 `golang-go` 是 1.18，太旧，
+  不要装那个；也不用加 PPA）：
+
+  ```bash
+  sudo add-apt-repository universe   # 若尚未启用 universe
+  sudo apt update
+  sudo apt install golang-1.26-go
+  export PATH=/usr/lib/go-1.26/bin:$PATH   # 版本包不改 /usr/bin/go，需把它的 bin 放前面
+  go version   # 应显示 go1.26.x
+  ```
+
+  Node 没有类似的官方版本包：Ubuntu 22.04 官方源的 `nodejs` 是 12.x，
+  太旧（前端 Vite 6 需要 Node 20+），不要直接 `apt install nodejs`。
+  想走 apt 路线，用 NodeSource 的 apt 源装 Node 20（服务器在国外，
+  国内网络可能慢；装不上时可改从 npmmirror 镜像
+  `https://npmmirror.com/mirrors/node/` 手动下 Node 20 的 linux-x64 包）：
+
+  ```bash
+  sudo apt install -y ca-certificates curl gnupg
+  sudo mkdir -p /etc/apt/keyrings
+  curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+  echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" | sudo tee /etc/apt/sources.list.d/nodesource.list
+  sudo apt update
+  sudo apt install -y nodejs
+  node -v   # 应显示 v20.x
+  npm -v
+  ```
+
+  只验收、不改前端时可以先不装 Node：若 `ls web/dist/assets` 有文件，
+  说明带了预构建前端，只跑 `make build-server` 即可；若 `web/dist/`
+  里只有占位 `index.html`（从 GitHub 克隆的情况），才需要装 Node 后
+  跑 `make build`。
 
 ## 构建
 
@@ -46,7 +77,7 @@ go env -w GOSUMDB=sum.golang.google.cn
 ```
 
 Go 安装包本身也可从阿里云镜像下载：
-`https://mirrors.aliyun.com/golang/go1.27.5.linux-amd64.tar.gz`。
+`https://mirrors.aliyun.com/golang/` 下的 `go<版本>.linux-amd64.tar.gz`（选 1.25 或更新）。
 前端 `npm install` 慢时可换源：`npm config set registry https://registry.npmmirror.com`。
 
 ## 运行
