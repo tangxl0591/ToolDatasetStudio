@@ -33,6 +33,22 @@ make build        # 先构建前端（web/dist），再编译后端
 不改前端可以只跑 `make build-server`（不需要 Node）。克隆后若只跑
 `make build-server`，打开页面只会看到“前端尚未构建”的占位页。
 
+### 国内网络：配置镜像源
+
+若下载 Go 工具链/依赖超时（`proxy.golang.org` 连不上），先配置国内 GOPROXY
+（阿里、腾讯、七牛任选其一），工具链和依赖下载都会走镜像：
+
+```bash
+go env -w GOPROXY=https://mirrors.aliyun.com/goproxy/,direct
+# 备选：go env -w GOPROXY=https://mirrors.cloud.tencent.com/go/,direct
+# 备选：go env -w GOPROXY=https://goproxy.cn,direct
+go env -w GOSUMDB=sum.golang.google.cn
+```
+
+Go 安装包本身也可从阿里云镜像下载：
+`https://mirrors.aliyun.com/golang/go1.27.5.linux-amd64.tar.gz`。
+前端 `npm install` 慢时可换源：`npm config set registry https://registry.npmmirror.com`。
+
 ## 运行
 
 ```bash
