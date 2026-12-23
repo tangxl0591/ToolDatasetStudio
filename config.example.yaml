@@ -1,0 +1,15 @@
+# ToolDatasetStudio 配置示例。
+# 使用方法：复制为 config.yaml 放在程序同目录（或当前目录），按需修改。
+# 不提供 config.yaml 时使用以下默认值。
+# 注意：第三期起配置文件将包含 AI API Key，届时请把权限设为仅当前用户可读写（chmod 600 config.yaml）。
+
+server:
+  # 监听地址。默认仅本机访问；需要从局域网/宿主机访问时改为 0.0.0.0。
+  host: "127.0.0.1"
+  port: 8080
+
+storage:
+  # 数据目录（SQLite 数据库所在处）与导出目录。
+  # 相对路径相对于配置文件所在目录；使用默认配置时相对于程序所在目录。
+  data_dir: "data"
+  exports_dir: "exports"

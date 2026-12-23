@@ -1,0 +1,101 @@
+package api
+
+import (
+	"io/fs"
+	"mime"
+	"net/http"
+	"path"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"tooldatasetstudio/web"
+)
+
+// maxBodyBytes 是 API 请求体上限（导入 Tools JSON 需要较大空间）。
+const maxBodyBytes = 5 << 20 // 5 MB
+
+// NewRouter 组装 Gin 路由：/api/v1 接口 + 前端静态页面（SPA fallback）。
+func NewRouter(db *gorm.DB) *gin.Engine {
+	s := NewServer(db)
+	r := gin.New()
+	r.Use(gin.Logger(), gin.Recovery())
+
+	apiGroup := r.Group("/api/v1")
+	apiGroup.Use(limitBody(maxBodyBytes))
+	{
+		apiGroup.GET("/stats/overview", s.statsOverview)
+
+		apiGroup.GET("/projects", s.listProjects)
+		apiGroup.POST("/projects", s.createProject)
+		apiGroup.GET("/projects/:id", s.getProject)
+		apiGroup.PUT("/projects/:id", s.updateProject)
+		apiGroup.DELETE("/projects/:id", s.deleteProject)
+
+		apiGroup.GET("/projects/:id/tools", s.listTools)
+		apiGroup.POST("/projects/:id/tools", s.createTool)
+		apiGroup.POST("/projects/:id/tools/import", s.importTools)
+		apiGroup.GET("/projects/:id/tools/export", s.exportTools)
+
+		apiGroup.GET("/tools/:id", s.getTool)
+		apiGroup.PUT("/tools/:id", s.updateTool)
+		apiGroup.DELETE("/tools/:id", s.deleteTool)
+	}
+
+	r.NoRoute(spaHandler)
+	return r
+}
+
+func limitBody(max int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, max)
+		}
+		c.Next()
+	}
+}
+
+// spaHandler 提供嵌入的前端静态文件；未知路径回退到 index.html，
+// 保证 SPA 子路由刷新不 404。/api/ 下的未知路径返回 JSON 404。
+func spaHandler(c *gin.Context) {
+	reqPath := c.Request.URL.Path
+	if strings.HasPrefix(reqPath, "/api/") {
+		fail(c, http.StatusNotFound, CodeNotFound, "接口不存在: "+reqPath, nil)
+		return
+	}
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		fail(c, http.StatusNotFound, CodeNotFound, "路径不存在: "+reqPath, nil)
+		return
+	}
+
+	dist, err := fs.Sub(web.Dist, "dist")
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
+	clean := strings.TrimPrefix(path.Clean("/"+reqPath), "/")
+	if clean != "" && clean != "." {
+		if data, err := fs.ReadFile(dist, clean); err == nil {
+			contentType := mime.TypeByExtension(path.Ext(clean))
+			if contentType == "" {
+				contentType = http.DetectContentType(data)
+			}
+			// 带哈希的构建产物可长缓存；其余文件不缓存。
+			if strings.HasPrefix(clean, "assets/") {
+				c.Header("Cache-Control", "public, max-age=31536000, immutable")
+			} else {
+				c.Header("Cache-Control", "no-cache")
+			}
+			c.Data(http.StatusOK, contentType, data)
+			return
+		}
+	}
+	index, err := fs.ReadFile(dist, "index.html")
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-cache")
+	c.Data(http.StatusOK, "text/html; charset=utf-8", index)
+}

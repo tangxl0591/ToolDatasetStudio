@@ -1,0 +1,137 @@
+# ToolDatasetStudio
+
+本地训练数据管理工具，为 Google FunctionGemma-270M-IT 准备自定义 Tools 微调数据：
+管理 Tool 定义 → 生成训练样本 → 校验审核 → 导出 JSONL 数据集。平台本身不训练模型。
+
+最终形态是一个 Go 单二进制：本地运行起服务，浏览器网页访问（默认 http://127.0.0.1:8080）。
+Vue 前端已嵌入二进制，运行机器不需要安装 Node。
+
+> 当前进度：**第一期**（骨架 + 项目/Tools 管理）。四期计划见 `doc/需求文档.md`，
+> 完整规格见 `doc/原始设计文档.md`，决策与进展见 `doc/记忆文档.md`。
+
+## 环境要求
+
+- 运行：Ubuntu 22.04 / 24.04（linux/amd64，含 VMware 虚拟机），无需 GPU/CUDA
+- 构建：Go 1.27.5+（与 `go.mod` 一致，Ubuntu 22.04 apt 里的 Go 太旧，不要用）、
+  Node 20+（含 npm）；仅构建时需要
+
+## 构建
+
+```bash
+make build        # 先构建前端（web/dist），再编译后端
+```
+
+产物为项目根目录下的 `./tool-dataset-studio` 单个可执行文件。
+也可以分步执行：`make web`（前端）、`make build-server`（后端）。
+
+全新克隆后直接 `make build` 即可：仓库内含 `web/dist/index.html` 占位页，
+保证未构建前端时 `go build` 也能通过；`make build` 会用真实前端覆盖它。
+
+注意两种来源的区别：**从 GitHub 克隆的代码不含预构建前端**
+（`web/dist/` 构建产物不进仓库），必须 `make build`（需要 Node）；
+只有 Luna 交付的源码包里带了预构建的 `web/dist/`，那种情况下
+不改前端可以只跑 `make build-server`（不需要 Node）。克隆后若只跑
+`make build-server`，打开页面只会看到“前端尚未构建”的占位页。
+
+## 运行
+
+```bash
+./tool-dataset-studio            # 默认监听 127.0.0.1:8080
+# 浏览器打开 http://127.0.0.1:8080
+```
+
+- 数据文件放在程序旁的 `data/`（SQLite 数据库）、`exports/`（导出目录），首次启动自动创建并迁移。
+- 按 Ctrl+C 安全退出（优雅关闭，先停 HTTP 再关数据库）。
+- 也可以指定配置文件：`./tool-dataset-studio -config /path/to/config.yaml`。
+
+## 配置
+
+不提供 `config.yaml` 时使用默认值。需要改监听地址/端口或数据目录时，
+把 `config.example.yaml` 复制为程序同目录（或当前目录）的 `config.yaml` 后修改：
+
+```yaml
+server:
+  host: "127.0.0.1"   # 需要从局域网/宿主机浏览器访问时改为 "0.0.0.0"
+  port: 8080
+storage:
+  data_dir: "data"      # 相对路径相对于配置文件所在目录
+  exports_dir: "exports"
+```
+
+默认仅本机可访问；改成 `0.0.0.0` 后同网段设备可通过本机 IP 访问，
+请只在可信网络中这样做（当前版本无登录鉴权）。
+
+## 第一期功能
+
+- 项目管理：新建 / 编辑 / 删除（二次确认，级联删除其下 Tools）、搜索、分页
+- Tools 管理（项目上下文内）：按类别分组、搜索/类别筛选、新建 / 编辑 / 删除
+- Tool 编辑双模式：表单编辑（参数行：名称/类型/必填/描述/枚举）与 JSON Schema 编辑，
+  数据互通；表单无法表示的复杂 Schema 会明确提示改用 JSON 模式
+- 导入 / 导出 OpenAI Function Calling 风格 Tools JSON；导入逐条校验并报告成功/失败明细，
+  重名不覆盖
+- 服务端校验：Tool 名须为合法函数标识符且项目内唯一；parameters 须为合法 JSON Schema
+  （type 必须为 object、required 须在 properties 中定义等），无效时返回具体错误路径与原因
+- 概览页：项目数、Tool 总数、项目列表入口
+
+## API 概览
+
+统一前缀 `/api/v1`，统一响应 `{"data": ..., "error": null}`；
+出错时 `error` 含稳定错误码（`VALIDATION_ERROR` / `NOT_FOUND` / `CONFLICT` 等）、
+中文消息与字段级 `details`。列表接口返回 `items / total / page / page_size`。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/stats/overview` | 项目数、Tool 总数 |
+| GET/POST | `/projects` | 项目列表（`q` 搜索）/ 创建 |
+| GET/PUT/DELETE | `/projects/{id}` | 项目读取 / 更新 / 删除（级联删 Tools） |
+| GET/POST | `/projects/{id}/tools` | Tool 列表（`q`、`category` 筛选）/ 创建 |
+| POST | `/projects/{id}/tools/import` | 导入 Tools JSON 数组，返回逐条结果 |
+| GET | `/projects/{id}/tools/export` | 导出全部 Tools（加 `?download=1` 直接下载文件） |
+| GET/PUT/DELETE | `/tools/{id}` | Tool 读取 / 更新 / 删除 |
+
+导入条目支持 OpenAI 风格 `{"type":"function","function":{...}}`（可附带非标准字段
+`category` 以保留分类），也接受扁平风格 `{"name":...,"description":...,"parameters":...}`。
+
+## 目录说明
+
+```text
+ToolDatasetStudio/
+├── cmd/server/          # 服务入口（优雅关闭）
+├── internal/
+│   ├── api/             # REST API、统一响应、SPA 静态服务
+│   ├── config/          # config.yaml 加载
+│   ├── model/           # GORM 模型（projects / tools）
+│   ├── storage/         # SQLite 打开与迁移
+│   └── validation/      # 字段与 JSON Schema 服务端校验
+├── web/                 # Vue 3 + TypeScript + Element Plus 前端
+│   ├── src/             # api / layouts / views / components / router
+│   ├── dist/            # 前端构建产物（embed 进二进制）
+│   └── embed.go
+├── data/                # SQLite 数据库（运行时生成）
+├── exports/             # 导出文件（第四期起使用）
+├── doc/                 # 需求文档 / 原始设计文档 / 记忆文档
+├── config.example.yaml
+├── Makefile
+└── README.md
+```
+
+## 本地开发
+
+```bash
+make build-server && ./tool-dataset-studio   # 后端（需 web/dist 存在，占位页即可）
+make dev-web                                 # 前端开发服务器 :5173，/api 自动代理到 :8080
+```
+
+## 数据备份
+
+备份即拷贝 `data/tool_dataset_studio.db`（建议停服务后拷贝，或连同
+`-wal`、`-shm` 文件一起拷贝）。数据库迁移在启动时自动执行。
+
+## 已知限制（第一期）
+
+- 仅项目与 Tools 管理；样本生成、审核、数据集导出在后续期实现。
+- 无登录鉴权，定位单机使用；不要把监听地址暴露到不可信网络。
+- Tool 的 `sample_count` 恒为 0（第二期起为真实样本数）。
+- 表单编辑不支持嵌套对象、组合 Schema（anyOf 等）与含逗号的枚举值，
+  这类 Schema 请用 JSON 编辑模式（界面会明确提示，不会静默丢数据）。
+- 不提供 Docker 部署（项目决策），只交付单二进制 + 源码。

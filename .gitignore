@@ -1,0 +1,21 @@
+# 构建产物
+/tool-dataset-studio
+
+# 本地数据与配置（不要提交）
+/data/*
+!/data/.gitkeep
+/exports/*
+!/exports/.gitkeep
+/config.yaml
+*.db
+*.db-wal
+*.db-shm
+
+# 前端
+/web/node_modules/
+/web/dist/*
+# 保留占位页，保证未构建前端时 go build 也能通过（embed 需要 dist 存在）；
+# 执行 npm run build 后该文件会被真实入口页覆盖，属正常现象。
+!/web/dist/index.html
+
+.DS_Store
