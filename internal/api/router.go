@@ -17,8 +17,9 @@ import (
 const maxBodyBytes = 5 << 20 // 5 MB
 
 // NewRouter 组装 Gin 路由：/api/v1 接口 + 前端静态页面（SPA fallback）。
-func NewRouter(db *gorm.DB) *gin.Engine {
-	s := NewServer(db)
+// exportsDir 是数据集导出包的落盘目录。
+func NewRouter(db *gorm.DB, exportsDir string) *gin.Engine {
+	s := NewServer(db, exportsDir)
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
@@ -51,6 +52,12 @@ func NewRouter(db *gorm.DB) *gin.Engine {
 		apiGroup.PUT("/samples/:id", s.updateSample)
 		apiGroup.DELETE("/samples/:id", s.deleteSample)
 		apiGroup.POST("/samples/:id/validate", s.validateSample)
+
+		apiGroup.GET("/projects/:id/exports/preview", s.previewExport)
+		apiGroup.POST("/projects/:id/exports", s.createExport)
+		apiGroup.GET("/projects/:id/exports", s.listExports)
+		apiGroup.GET("/exports/:id", s.getExport)
+		apiGroup.GET("/exports/:id/download", s.downloadExport)
 	}
 
 	r.NoRoute(spaHandler)

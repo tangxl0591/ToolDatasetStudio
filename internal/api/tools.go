@@ -439,11 +439,18 @@ func parseImportItem(raw json.RawMessage) (toolInput, string) {
 	return flat, ""
 }
 
-// exportTools 导出项目全部 Tools 为 OpenAI 风格 JSON 数组。
-// 默认走统一响应信封；加 ?download=1 时直接下载 tools.json 文件。
+// exportTools 导出项目全部 Tools 为 JSON 数组。
+// format=openai（默认，参数类型小写）| functiongemma（参数类型大写，
+// 可直接喂 FunctionGemma 训练管线）。默认走统一响应信封；
+// 加 ?download=1 时直接下载文件，文件名带格式标识。
 func (s *Server) exportTools(c *gin.Context) {
 	projectID, valid := parseID(c, "id")
 	if !valid {
+		return
+	}
+	format, err := parseExportFormat(c.Query("format"), FormatOpenAI)
+	if err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
 		return
 	}
 	if _, found := s.findProject(c, projectID); !found {
@@ -457,12 +464,11 @@ func (s *Server) exportTools(c *gin.Context) {
 	}
 	out := make([]openAITool, 0, len(tools))
 	for i := range tools {
-		var t openAITool
-		t.Type = "function"
-		t.Category = tools[i].Category
-		t.Function.Name = tools[i].Name
-		t.Function.Description = tools[i].Description
-		t.Function.Parameters = json.RawMessage(tools[i].SchemaJSON)
+		t, err := toolDefinition(&tools[i], format, true)
+		if err != nil {
+			failInternal(c, err)
+			return
+		}
 		out = append(out, t)
 	}
 	if c.Query("download") == "1" {
@@ -471,7 +477,8 @@ func (s *Server) exportTools(c *gin.Context) {
 			failInternal(c, err)
 			return
 		}
-		c.Header("Content-Disposition", `attachment; filename="tools.json"`)
+		c.Header("Content-Disposition",
+			fmt.Sprintf(`attachment; filename="tools-%s.json"`, format))
 		c.Data(http.StatusOK, "application/json; charset=utf-8", append(body, '\n'))
 		return
 	}

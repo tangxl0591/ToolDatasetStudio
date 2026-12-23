@@ -171,14 +171,14 @@ journalctl -u tool-dataset-studio -f
 该端口的设备都能查看、修改、删除项目与样本。只在可信局域网内开启，
 不要做公网端口映射；不需要局域网访问时保持默认 `127.0.0.1`。
 
-## 功能（第一、二期）
+## 功能（第一、二期 + 数据集导出提前版）
 
 - 项目管理：新建 / 编辑 / 删除（二次确认，级联删除其下 Tools）、搜索、分页
 - Tools 管理（项目上下文内）：按类别分组、搜索/类别筛选、新建 / 编辑 / 删除
 - Tool 编辑双模式：表单编辑（参数行：名称/类型/必填/描述/枚举）与 JSON Schema 编辑，
   数据互通；表单无法表示的复杂 Schema 会明确提示改用 JSON 模式
-- 导入 / 导出 OpenAI Function Calling 风格 Tools JSON；导入逐条校验并报告成功/失败明细，
-  重名不覆盖
+- 导入 / 导出 Tools JSON；导入逐条校验并报告成功/失败明细，重名不覆盖；
+  导出可选 OpenAI 格式（参数类型小写）或 FunctionGemma 格式（大写）
 - 服务端校验：Tool 名须为合法函数标识符且项目内唯一；parameters 须为合法 JSON Schema
   （type 必须为 object、required 须在 properties 中定义等），无效时返回具体错误路径与原因
 - 概览页：项目数、Tool 总数、样本总数与待审核/已通过/已拒绝/校验失败/冲突统计
@@ -192,8 +192,41 @@ journalctl -u tool-dataset-studio -f
 - 数据审核：待审核主视图，逐条/批量通过、拒绝、重校验；
   冲突与校验失败样本明确标示且不能通过
 - 负样本：内部保存为 user 文本 + assistant 文本回复（无 tool_calls），
-  界面明确标注；**导出格式待指定 FunctionGemma Notebook 后在第四期确认**，
-  不会伪装成普通 Tool Call
+  界面明确标注；数据集导出时转换为 `reject_request` 调用
+  （`reason=unsupported_request`，`message` 为原回复文本）
+- 数据集导出（提前版）：审核通过样本按比例+固定种子划分，
+  导出 zip 包（tools.json + train/validation/test.jsonl + metadata.json），
+  格式可选 OpenAI / FunctionGemma，详见下节
+
+## 数据集导出
+
+在「数据集导出」页操作：选项目、选格式、设划分比例与随机种子、
+选每条样本携带的 Tools 范围，预览可导出数与排除原因后导出 zip 包
+（也落在程序旁 `exports/` 目录，可在导出历史里重新下载）。
+
+**两种格式区别**：结构完全一致，区别只在 Tool 定义的参数类型大小写。
+
+- **FunctionGemma 格式**：类型大写（`STRING` / `BOOLEAN` / `OBJECT` / `ARRAY` /
+  `INTEGER`），可直接喂 FunctionGemma 训练管线（mobile-actions 风格 JSONL）。
+- **OpenAI 格式**：标准 JSON Schema 小写（`string` / `boolean` / `object`）。
+
+导出包内容：
+
+- `tools.json`：项目全部 Tool 定义（按所选格式大小写）
+- `train.jsonl` / `validation.jsonl` / `test.jsonl`：每行一条样本，
+  `{"metadata": "<split>", "tools": [...], "messages": [developer, user, assistant(tool_calls)]}`，
+  其中 `arguments` 为 JSON 字符串。负样本转换为 `reject_request` 调用
+  （项目需有该 Tool，否则排除并在 metadata 计数）。
+- `metadata.json`：格式、比例、种子、Tools 范围、各 split 数量、
+  Tool/语言分布、排除计数、生成时间与数据版本。
+
+规则：仅导出审核通过、无冲突、校验通过的样本（导出时按当前 Tool Schema
+复检）；按规范化文本分组划分，同一说法不跨集合；固定种子保证同数据
+重复导出划分一致。每条样本的 `tools` 可选「目标 Tool + control 工具」
+（reject_request / request_clarification，如有）或「项目全部 Tool」。
+
+Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式标识
+（`tools-openai.json` / `tools-functiongemma.json`）。
 
 ## API 概览
 
@@ -208,7 +241,7 @@ journalctl -u tool-dataset-studio -f
 | GET/PUT/DELETE | `/projects/{id}` | 项目读取 / 更新 / 删除（级联删 Tools） |
 | GET/POST | `/projects/{id}/tools` | Tool 列表（`q`、`category` 筛选）/ 创建 |
 | POST | `/projects/{id}/tools/import` | 导入 Tools JSON 数组，返回逐条结果 |
-| GET | `/projects/{id}/tools/export` | 导出全部 Tools（加 `?download=1` 直接下载文件） |
+| GET | `/projects/{id}/tools/export` | 导出全部 Tools（`format=openai\|functiongemma`，加 `?download=1` 直接下载） |
 | GET/PUT/DELETE | `/tools/{id}` | Tool 读取 / 更新 / 删除（有关联样本时先返回冲突，`?force=1` 级联删除） |
 | POST | `/projects/{id}/generation-tasks` | 创建模板生成任务（同步执行，返回成功/跳过/失败与容量） |
 | GET | `/generation-tasks/{id}` | 查询生成任务状态与计数 |
@@ -217,6 +250,11 @@ journalctl -u tool-dataset-studio -f
 | PUT/DELETE | `/samples/{id}` | 编辑（重校验）/ 删除样本 |
 | POST | `/samples/{id}/validate` | 重新校验样本 |
 | POST | `/projects/{id}/samples/batch-review` | 批量 `approve`/`reject`/`revalidate`，逐条返回结果 |
+| GET | `/projects/{id}/exports/preview` | 导出预览：可导出数、排除分类、Tool/语言分布 |
+| POST | `/projects/{id}/exports` | 创建数据集导出（`format`/`ratios`/`seed`/`tool_scope`） |
+| GET | `/projects/{id}/exports` | 导出历史列表 |
+| GET | `/exports/{id}` | 导出记录详情 |
+| GET | `/exports/{id}/download` | 下载导出包 zip |
 
 导入条目支持 OpenAI 风格 `{"type":"function","function":{...}}`（可附带非标准字段
 `category` 以保留分类），也接受扁平风格 `{"name":...,"description":...,"parameters":...}`。
@@ -229,7 +267,7 @@ ToolDatasetStudio/
 ├── internal/
 │   ├── api/             # REST API、统一响应、SPA 静态服务
 │   ├── config/          # config.yaml 加载
-│   ├── model/           # GORM 模型（projects / tools / samples / generation_tasks）
+│   ├── model/           # GORM 模型（projects / tools / samples / generation_tasks / exports）
 │   ├── generation/      # 模板样本生成引擎
 │   ├── storage/         # SQLite 打开与迁移
 │   └── validation/      # 字段、JSON Schema 与样本服务端校验
@@ -238,7 +276,7 @@ ToolDatasetStudio/
 │   ├── dist/            # 前端构建产物（embed 进二进制）
 │   └── embed.go
 ├── data/                # SQLite 数据库（运行时生成）
-├── exports/             # 导出文件（第四期起使用）
+├── exports/             # 数据集导出包 zip（运行时生成）
 ├── doc/                 # 需求文档 / 原始设计文档 / 记忆文档
 ├── config.example.yaml
 ├── Makefile
@@ -257,10 +295,12 @@ make dev-web                                 # 前端开发服务器 :5173，/ap
 备份即拷贝 `data/tool_dataset_studio.db`（建议停服务后拷贝，或连同
 `-wal`、`-shm` 文件一起拷贝）。数据库迁移在启动时自动执行。
 
-## 已知限制（第二期）
+## 已知限制
 
-- AI 生成在第三期、数据集导出在第四期实现；当前只有模板生成与手动新建。
-- 负样本只做内部存储、模板生成与审核，导出标注格式待指定 Notebook 后确认。
+- AI 生成在第三期实现；当前只有模板生成与手动新建。数据集导出为提前版，
+  第四期再补导出样例预览、Tool 范围细选与全量验收。
+- 负样本导出统一转换为 `reject_request` 调用；`request_clarification`
+  类样本（缺参数追问）暂无专门生成方式，可手动新建该 Tool 的样本。
 - 无登录鉴权；局域网访问（`host: "0.0.0.0"`）只应在可信网段开启，
   不要暴露到公网。
 - 模板生成对布尔/枚举/数值参数覆盖较好；自由文本参数的表达多样性有限，

@@ -50,7 +50,7 @@
           </el-checkbox-group>
           <div class="hint">
             负样本为无关请求/不支持功能类文本，内部保存为 user + assistant 文本回复；
-            导出格式待指定 Notebook 后在第四期确认。
+            数据集导出时转换为 reject_request 调用（项目需有该 Tool）。
           </div>
         </el-form-item>
         <el-form-item label="目标数量">

@@ -27,6 +27,10 @@
           <el-icon><CircleCheck /></el-icon>
           <span>数据审核</span>
         </el-menu-item>
+        <el-menu-item index="/export">
+          <el-icon><Download /></el-icon>
+          <span>数据集导出</span>
+        </el-menu-item>
       </el-menu>
       <div class="aside-footer">FunctionGemma<br />微调数据准备</div>
     </el-aside>
@@ -39,7 +43,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { CircleCheck, DataBoard, Folder, List, MagicStick, Tools } from '@element-plus/icons-vue'
+import {
+  CircleCheck,
+  DataBoard,
+  Download,
+  Folder,
+  List,
+  MagicStick,
+  Tools,
+} from '@element-plus/icons-vue'
 
 const route = useRoute()
 const activeMenu = computed(() => {
@@ -50,6 +62,7 @@ const activeMenu = computed(() => {
   if (route.path.startsWith('/generation')) return '/generation'
   if (route.path.startsWith('/samples')) return '/samples'
   if (route.path.startsWith('/review')) return '/review'
+  if (route.path.startsWith('/export')) return '/export'
   return '/'
 })
 </script>

@@ -1,5 +1,5 @@
-// Package model 定义数据库模型。第二期包含 projects、tools、samples、
-// generation_tasks 四张表；exports 在第四期加入。
+// Package model 定义数据库模型。包含 projects、tools、samples、
+// generation_tasks、exports 五张表。
 package model
 
 import "time"
@@ -15,6 +15,7 @@ type Project struct {
 	Tools           []Tool           `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 	Samples         []Sample         `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 	GenerationTasks []GenerationTask `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	Exports         []Export         `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 }
 
 // Tool 是一个 Function Calling 工具定义。
@@ -78,4 +79,19 @@ type Sample struct {
 	Project        *Project        `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 	Tool           *Tool           `gorm:"foreignKey:ToolID;constraint:OnDelete:CASCADE" json:"-"`
 	GenerationTask *GenerationTask `gorm:"foreignKey:GenerationTaskID;constraint:OnDelete:SET NULL" json:"-"`
+}
+
+// Export 是一次数据集导出记录。导出包 zip 落在 exports/ 目录，
+// OutputPath 只保存文件名（不含目录），下载时与导出目录拼接。
+type Export struct {
+	ID              uint      `gorm:"primaryKey" json:"id"`
+	ProjectID       uint      `gorm:"not null;index" json:"project_id"`
+	Version         string    `gorm:"size:64;not null" json:"version"`
+	Format          string    `gorm:"size:32;not null;index" json:"format"`
+	SplitConfigJSON string    `gorm:"type:text;not null" json:"-"`
+	ManifestJSON    string    `gorm:"type:text;not null" json:"-"`
+	OutputPath      string    `gorm:"size:512;not null" json:"output_path"`
+	CreatedAt       time.Time `json:"created_at"`
+
+	Project *Project `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 }

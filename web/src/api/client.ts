@@ -198,6 +198,60 @@ export interface BatchReviewResult {
   results: { id: number; success: boolean; status?: string; error?: string }[]
 }
 
+export type ExportFormat = 'openai' | 'functiongemma'
+
+export interface ExcludedCounts {
+  not_approved: number
+  conflict: number
+  validation_failed: number
+  negative_without_reject_tool: number
+}
+
+export interface ExportPreview {
+  format: ExportFormat
+  total_samples: number
+  exportable_count: number
+  excluded_count: number
+  excluded: ExcludedCounts
+  tool_distribution: Record<string, number>
+  language_distribution: Record<string, number>
+  has_reject_tool: boolean
+}
+
+export interface ExportInput {
+  format: ExportFormat
+  ratios: { train: number; validation: number; test: number }
+  seed: number
+  tool_scope: 'all' | 'relevant'
+}
+
+export interface ExportManifest {
+  files: { name: string; size?: number }[]
+  counts: { train: number; validation: number; test: number }
+  total_exported: number
+  excluded_count: number
+  excluded: ExcludedCounts
+  tool_distribution: Record<string, number>
+  language_distribution: Record<string, number>
+  warnings: string[]
+}
+
+export interface ExportRecord {
+  id: number
+  project_id: number
+  version: string
+  format: ExportFormat
+  split_config: {
+    format: ExportFormat
+    ratios: { train: number; validation: number; test: number }
+    seed: number
+    tool_scope: 'all' | 'relevant'
+  }
+  manifest: ExportManifest
+  output_path: string
+  created_at: string
+}
+
 function qs(params: Record<string, string | number | undefined>): string {
   const sp = new URLSearchParams()
   for (const [k, v] of Object.entries(params)) {
@@ -249,9 +303,9 @@ export const api = {
     return payload.data
   },
 
-  /** 导出项目全部 Tools 为 OpenAI 风格 JSON 数组。 */
-  exportTools: (projectId: number) =>
-    request<unknown[]>('GET', `/api/v1/projects/${projectId}/tools/export`),
+  /** 导出项目全部 Tools。openai=参数类型小写，functiongemma=大写。 */
+  exportTools: (projectId: number, format: ExportFormat = 'openai') =>
+    request<unknown[]>('GET', `/api/v1/projects/${projectId}/tools/export?format=${format}`),
 
   createGenerationTask: (projectId: number, input: GenerationInput) =>
     request<GenerationTask>('POST', `/api/v1/projects/${projectId}/generation-tasks`, input),
@@ -279,6 +333,18 @@ export const api = {
   validateSample: (id: number) => request<Sample>('POST', `/api/v1/samples/${id}/validate`),
   batchReview: (projectId: number, ids: number[], action: 'approve' | 'reject' | 'revalidate') =>
     request<BatchReviewResult>('POST', `/api/v1/projects/${projectId}/samples/batch-review`, { ids, action }),
+
+  previewExport: (projectId: number, format: ExportFormat) =>
+    request<ExportPreview>('GET', `/api/v1/projects/${projectId}/exports/preview?format=${format}`),
+  createExport: (projectId: number, input: ExportInput) =>
+    request<ExportRecord>('POST', `/api/v1/projects/${projectId}/exports`, input),
+  listExports: (projectId: number, page: number, pageSize: number) =>
+    request<ListData<ExportRecord>>(
+      'GET',
+      `/api/v1/projects/${projectId}/exports${qs({ page, page_size: pageSize })}`,
+    ),
+  /** 导出包 zip 下载地址（浏览器直接下载）。 */
+  exportDownloadUrl: (exportId: number) => `/api/v1/exports/${exportId}/download`,
 }
 
 /** 拉取项目全部 Tools（自动翻页），供分组展示。 */

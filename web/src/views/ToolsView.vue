@@ -17,7 +17,19 @@
           <el-option v-for="c in categories" :key="c" :label="c" :value="c" />
         </el-select>
         <el-button :disabled="!selectedProjectId" @click="importVisible = true">导入 JSON</el-button>
-        <el-button :disabled="!selectedProjectId" @click="exportJson">导出 JSON</el-button>
+        <el-dropdown :disabled="!selectedProjectId" @command="exportJson">
+          <el-button :disabled="!selectedProjectId">
+            导出 JSON<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="openai">导出 OpenAI 格式（类型小写）</el-dropdown-item>
+              <el-dropdown-item command="functiongemma">
+                导出 FunctionGemma 格式（类型大写）
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <el-button type="primary" :disabled="!selectedProjectId" @click="openCreate">新建 Tool</el-button>
       </div>
     </div>
@@ -83,7 +95,16 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { api, ApiError, fetchAllTools, formatTime, type Project, type Tool } from '@/api/client'
+import { ArrowDown } from '@element-plus/icons-vue'
+import {
+  api,
+  ApiError,
+  fetchAllTools,
+  formatTime,
+  type ExportFormat,
+  type Project,
+  type Tool,
+} from '@/api/client'
 import ToolEditorDialog from '@/components/ToolEditorDialog.vue'
 import ImportToolsDialog from '@/components/ImportToolsDialog.vue'
 
@@ -246,10 +267,10 @@ async function confirmDelete(row: Tool) {
   }
 }
 
-async function exportJson() {
+async function exportJson(format: ExportFormat) {
   if (!selectedProjectId.value) return
   try {
-    const data = await api.exportTools(selectedProjectId.value)
+    const data = await api.exportTools(selectedProjectId.value, format)
     if (data.length === 0) {
       ElMessage.warning('该项目暂无 Tool 可导出')
       return
@@ -258,10 +279,10 @@ async function exportJson() {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = 'tools.json'
+    a.download = `tools-${format}.json`
     a.click()
     URL.revokeObjectURL(url)
-    ElMessage.success(`已导出 ${data.length} 个 Tool`)
+    ElMessage.success(`已导出 ${data.length} 个 Tool（${format} 格式）`)
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '导出失败')
   }

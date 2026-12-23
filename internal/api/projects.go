@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -16,11 +18,14 @@ import (
 
 // Server 持有 API 处理器依赖。
 type Server struct {
-	db *gorm.DB
+	db         *gorm.DB
+	exportsDir string
 }
 
-// NewServer 创建 API Server。
-func NewServer(db *gorm.DB) *Server { return &Server{db: db} }
+// NewServer 创建 API Server。exportsDir 是数据集导出包的落盘目录。
+func NewServer(db *gorm.DB, exportsDir string) *Server {
+	return &Server{db: db, exportsDir: exportsDir}
+}
 
 // ---- DTO ----
 
@@ -261,12 +266,19 @@ func (s *Server) deleteProject(c *gin.Context) {
 	if _, found := s.findProject(c, id); !found {
 		return
 	}
+	// 先收集导出包文件名，事务成功后尽力删除磁盘文件。
+	var exportFiles []string
+	_ = s.db.Model(&model.Export{}).Where("project_id = ?", id).
+		Pluck("output_path", &exportFiles).Error
 	// 事务内显式级联删除（外键 ON DELETE CASCADE 为双保险）。
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("project_id = ?", id).Delete(&model.Sample{}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("project_id = ?", id).Delete(&model.GenerationTask{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("project_id = ?", id).Delete(&model.Export{}).Error; err != nil {
 			return err
 		}
 		if err := tx.Where("project_id = ?", id).Delete(&model.Tool{}).Error; err != nil {
@@ -277,6 +289,9 @@ func (s *Server) deleteProject(c *gin.Context) {
 	if err != nil {
 		failInternal(c, err)
 		return
+	}
+	for _, name := range exportFiles {
+		_ = os.Remove(filepath.Join(s.exportsDir, filepath.Base(name)))
 	}
 	ok(c, http.StatusOK, gin.H{"id": id, "deleted": true})
 }

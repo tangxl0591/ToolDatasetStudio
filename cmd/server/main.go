@@ -44,7 +44,7 @@ func main() {
 	}
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           api.NewRouter(db),
+		Handler:           api.NewRouter(db, cfg.ExportsDirAbs()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
