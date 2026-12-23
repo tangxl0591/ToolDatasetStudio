@@ -1,5 +1,5 @@
-// Package model 定义数据库模型。第一期只有 projects、tools 两张表，
-// 后续期的 samples / generation_tasks / exports 在对应期再加入。
+// Package model 定义数据库模型。第二期包含 projects、tools、samples、
+// generation_tasks 四张表；exports 在第四期加入。
 package model
 
 import "time"
@@ -12,7 +12,9 @@ type Project struct {
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 
-	Tools []Tool `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	Tools           []Tool           `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	Samples         []Sample         `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	GenerationTasks []GenerationTask `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 }
 
 // Tool 是一个 Function Calling 工具定义。
@@ -28,4 +30,52 @@ type Tool struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 
 	Project *Project `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	Samples []Sample `gorm:"foreignKey:ToolID;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// GenerationTask 是一次样本生成任务（第二期为模板生成，第三期扩展 AI 生成）。
+type GenerationTask struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	ProjectID      uint       `gorm:"not null;index" json:"project_id"`
+	Status         string     `gorm:"size:32;not null;index" json:"status"`
+	ConfigJSON     string     `gorm:"type:text;not null" json:"-"`
+	RequestedCount int        `gorm:"not null" json:"requested_count"`
+	SuccessCount   int        `gorm:"not null" json:"success_count"`
+	FailedCount    int        `gorm:"not null" json:"failed_count"`
+	SkippedCount   int        `gorm:"not null" json:"skipped_count"`
+	ErrorSummary   string     `gorm:"type:text" json:"error_summary"`
+	StartedAt      *time.Time `json:"started_at"`
+	FinishedAt     *time.Time `json:"finished_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+
+	Project *Project `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// Sample 是一条训练样本的内部中间格式。
+// ToolID 对负样本（拒绝调用）为空；ArgumentsJSON 始终保存 JSON 对象，
+// MessagesJSON 保存 developer/user/assistant 消息，负样本的 assistant 为文本回复。
+type Sample struct {
+	ID               uint      `gorm:"primaryKey" json:"id"`
+	ProjectID        uint      `gorm:"not null;index" json:"project_id"`
+	ToolID           *uint     `gorm:"index" json:"tool_id"`
+	UserText         string    `gorm:"type:text;not null" json:"user_text"`
+	ArgumentsJSON    string    `gorm:"type:text;not null" json:"-"`
+	MessagesJSON     string    `gorm:"type:text;not null" json:"-"`
+	Language         string    `gorm:"size:16;not null;index" json:"language"`
+	SampleType       string    `gorm:"size:32;not null;index" json:"sample_type"`
+	Source           string    `gorm:"size:32;not null;index" json:"source"`
+	Status           string    `gorm:"size:32;not null;index" json:"status"`
+	ValidationJSON   string    `gorm:"type:text;not null" json:"-"`
+	NormalizedText   string    `gorm:"type:text;not null;index" json:"-"`
+	NormalizedHash   string    `gorm:"size:64;not null;index" json:"normalized_hash"`
+	IsConflict       bool      `gorm:"not null;index" json:"is_conflict"`
+	IsNearDuplicate  bool      `gorm:"not null;index" json:"is_near_duplicate"`
+	GenerationTaskID *uint     `gorm:"index" json:"generation_task_id"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+
+	Project        *Project        `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+	Tool           *Tool           `gorm:"foreignKey:ToolID;constraint:OnDelete:CASCADE" json:"-"`
+	GenerationTask *GenerationTask `gorm:"foreignKey:GenerationTaskID;constraint:OnDelete:SET NULL" json:"-"`
 }

@@ -6,7 +6,7 @@
 最终形态是一个 Go 单二进制：本地运行起服务，浏览器网页访问（默认 http://127.0.0.1:8080）。
 Vue 前端已嵌入二进制，运行机器不需要安装 Node。
 
-> 当前进度：**第一期**（骨架 + 项目/Tools 管理）。四期计划见 `doc/需求文档.md`，
+> 当前进度：**第二期**（模板生成 + 样本审核）。四期计划见 `doc/需求文档.md`，
 > 完整规格见 `doc/原始设计文档.md`，决策与进展见 `doc/记忆文档.md`。
 
 ## 环境要求
@@ -108,7 +108,70 @@ storage:
 默认仅本机可访问；改成 `0.0.0.0` 后同网段设备可通过本机 IP 访问，
 请只在可信网络中这样做（当前版本无登录鉴权）。
 
-## 第一期功能
+## Ubuntu 部署与局域网访问
+
+在 Ubuntu 机器上把二进制与 `config.yaml` 放在同一目录，例如
+`/opt/tool-dataset-studio/`，`config.yaml` 写：
+
+```yaml
+server:
+  host: "0.0.0.0"   # 监听所有网卡，同网段设备可访问
+  port: 8080
+storage:
+  data_dir: "data"
+  exports_dir: "exports"
+```
+
+启动后日志会打印实际监听地址与检测到的局域网访问 URL，例如
+`访问地址: http://192.168.1.50:8080`，同网段电脑/手机浏览器打开该地址即可。
+也可以手动查本机 IP：
+
+```bash
+hostname -I
+```
+
+若启用了 UFW 防火墙，需要放行端口（只放行可信网段更安全，
+把 `192.168.1.0/24` 换成你的网段）：
+
+```bash
+sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
+sudo ufw status
+```
+
+需要开机自启时可用 systemd，创建
+`/etc/systemd/system/tool-dataset-studio.service`：
+
+```ini
+[Unit]
+Description=ToolDatasetStudio
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tool-dataset-studio
+ExecStart=/opt/tool-dataset-studio/tool-dataset-studio -config /opt/tool-dataset-studio/config.yaml
+Restart=on-failure
+RestartSec=3
+# 建议改成专用低权限用户，并确保该用户对 data/、exports/ 可写
+User=tool-dataset-studio
+Group=tool-dataset-studio
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now tool-dataset-studio
+sudo systemctl status tool-dataset-studio
+journalctl -u tool-dataset-studio -f
+```
+
+**安全提醒**：当前版本无登录鉴权。`host: "0.0.0.0"` 后，凡是能连到
+该端口的设备都能查看、修改、删除项目与样本。只在可信局域网内开启，
+不要做公网端口映射；不需要局域网访问时保持默认 `127.0.0.1`。
+
+## 功能（第一、二期）
 
 - 项目管理：新建 / 编辑 / 删除（二次确认，级联删除其下 Tools）、搜索、分页
 - Tools 管理（项目上下文内）：按类别分组、搜索/类别筛选、新建 / 编辑 / 删除
@@ -118,7 +181,19 @@ storage:
   重名不覆盖
 - 服务端校验：Tool 名须为合法函数标识符且项目内唯一；parameters 须为合法 JSON Schema
   （type 必须为 object、required 须在 properties 中定义等），无效时返回具体错误路径与原因
-- 概览页：项目数、Tool 总数、项目列表入口
+- 概览页：项目数、Tool 总数、样本总数与待审核/已通过/已拒绝/校验失败/冲突统计
+- 模板生成（无需 API Key）：多 Tool、多语言（中文/英文/中英混合）、
+  标准命令/口语表达/简短命令/边界值/负样本，参数取值系统化组合，
+  支持 `{参数名}` 自定义模板；容量不足或重复时如实报告成功/跳过/失败数
+- 样本管理：按 Tool/状态/语言/来源/类型/关键词/冲突筛选，分页、
+  手动新建、编辑后重校验、删除、批量审核
+- 自动校验与去重：参数按 Tool JSON Schema 校验（错误带路径与中文原因）；
+  完全重复跳过；同文本不同调用标记冲突且不能通过；近似重复给出提示
+- 数据审核：待审核主视图，逐条/批量通过、拒绝、重校验；
+  冲突与校验失败样本明确标示且不能通过
+- 负样本：内部保存为 user 文本 + assistant 文本回复（无 tool_calls），
+  界面明确标注；**导出格式待指定 FunctionGemma Notebook 后在第四期确认**，
+  不会伪装成普通 Tool Call
 
 ## API 概览
 
@@ -128,13 +203,20 @@ storage:
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/stats/overview` | 项目数、Tool 总数 |
+| GET | `/stats/overview` | 项目/Tool/样本总数与状态、校验失败、冲突统计 |
 | GET/POST | `/projects` | 项目列表（`q` 搜索）/ 创建 |
 | GET/PUT/DELETE | `/projects/{id}` | 项目读取 / 更新 / 删除（级联删 Tools） |
 | GET/POST | `/projects/{id}/tools` | Tool 列表（`q`、`category` 筛选）/ 创建 |
 | POST | `/projects/{id}/tools/import` | 导入 Tools JSON 数组，返回逐条结果 |
 | GET | `/projects/{id}/tools/export` | 导出全部 Tools（加 `?download=1` 直接下载文件） |
-| GET/PUT/DELETE | `/tools/{id}` | Tool 读取 / 更新 / 删除 |
+| GET/PUT/DELETE | `/tools/{id}` | Tool 读取 / 更新 / 删除（有关联样本时先返回冲突，`?force=1` 级联删除） |
+| POST | `/projects/{id}/generation-tasks` | 创建模板生成任务（同步执行，返回成功/跳过/失败与容量） |
+| GET | `/generation-tasks/{id}` | 查询生成任务状态与计数 |
+| GET | `/projects/{id}/samples` | 样本列表（`tool_id/status/language/source/sample_type/keyword/conflict` 筛选、分页） |
+| POST | `/projects/{id}/samples` | 手动新建样本（保存即校验，完全重复返回冲突） |
+| PUT/DELETE | `/samples/{id}` | 编辑（重校验）/ 删除样本 |
+| POST | `/samples/{id}/validate` | 重新校验样本 |
+| POST | `/projects/{id}/samples/batch-review` | 批量 `approve`/`reject`/`revalidate`，逐条返回结果 |
 
 导入条目支持 OpenAI 风格 `{"type":"function","function":{...}}`（可附带非标准字段
 `category` 以保留分类），也接受扁平风格 `{"name":...,"description":...,"parameters":...}`。
@@ -147,9 +229,10 @@ ToolDatasetStudio/
 ├── internal/
 │   ├── api/             # REST API、统一响应、SPA 静态服务
 │   ├── config/          # config.yaml 加载
-│   ├── model/           # GORM 模型（projects / tools）
+│   ├── model/           # GORM 模型（projects / tools / samples / generation_tasks）
+│   ├── generation/      # 模板样本生成引擎
 │   ├── storage/         # SQLite 打开与迁移
-│   └── validation/      # 字段与 JSON Schema 服务端校验
+│   └── validation/      # 字段、JSON Schema 与样本服务端校验
 ├── web/                 # Vue 3 + TypeScript + Element Plus 前端
 │   ├── src/             # api / layouts / views / components / router
 │   ├── dist/            # 前端构建产物（embed 进二进制）
@@ -174,11 +257,14 @@ make dev-web                                 # 前端开发服务器 :5173，/ap
 备份即拷贝 `data/tool_dataset_studio.db`（建议停服务后拷贝，或连同
 `-wal`、`-shm` 文件一起拷贝）。数据库迁移在启动时自动执行。
 
-## 已知限制（第一期）
+## 已知限制（第二期）
 
-- 仅项目与 Tools 管理；样本生成、审核、数据集导出在后续期实现。
-- 无登录鉴权，定位单机使用；不要把监听地址暴露到不可信网络。
-- Tool 的 `sample_count` 恒为 0（第二期起为真实样本数）。
+- AI 生成在第三期、数据集导出在第四期实现；当前只有模板生成与手动新建。
+- 负样本只做内部存储、模板生成与审核，导出标注格式待指定 Notebook 后确认。
+- 无登录鉴权；局域网访问（`host: "0.0.0.0"`）只应在可信网段开启，
+  不要暴露到公网。
+- 模板生成对布尔/枚举/数值参数覆盖较好；自由文本参数的表达多样性有限，
+  可用自定义模板补充，后续 AI 生成会进一步补齐。
 - 表单编辑不支持嵌套对象、组合 Schema（anyOf 等）与含逗号的枚举值，
   这类 Schema 请用 JSON 编辑模式（界面会明确提示，不会静默丢数据）。
 - 不提供 Docker 部署（项目决策），只交付单二进制 + 源码。

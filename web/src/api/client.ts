@@ -62,6 +62,8 @@ export interface Project {
   name: string
   description: string
   tool_count: number
+  sample_count: number
+  pending_review_count: number
   created_at: string
   updated_at: string
 }
@@ -95,6 +97,105 @@ export interface ImportResult {
 export interface StatsOverview {
   project_count: number
   tool_count: number
+  sample_count: number
+  sample_status_counts: Record<string, number>
+  pending_review_count: number
+  approved_count: number
+  rejected_count: number
+  validation_failed_count: number
+  conflict_count: number
+}
+
+export interface SampleValidation {
+  valid: boolean
+  errors: FieldError[]
+  warnings?: string[]
+  conflict: boolean
+  near_duplicate: boolean
+  checked_at: string
+}
+
+export interface Sample {
+  id: number
+  project_id: number
+  tool_id: number | null
+  tool_name: string
+  user_text: string
+  arguments: Record<string, unknown>
+  assistant_text: string
+  messages: unknown[]
+  language: string
+  sample_type: string
+  source: string
+  status: string
+  validation: SampleValidation
+  normalized_hash: string
+  is_conflict: boolean
+  is_near_duplicate: boolean
+  generation_task_id: number | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SampleInput {
+  tool_id?: number | null
+  tool_name?: string
+  user_text: string
+  arguments: Record<string, unknown>
+  assistant_text?: string
+  language: string
+  sample_type: string
+}
+
+export interface SampleFilters {
+  tool_id?: number | string
+  status?: string
+  language?: string
+  source?: string
+  sample_type?: string
+  keyword?: string
+  conflict?: boolean
+}
+
+export interface GenerationTask {
+  id: number
+  project_id: number
+  status: string
+  config: {
+    source?: string
+    tool_ids?: number[]
+    languages?: string[]
+    sample_types?: string[]
+    target_count?: number
+    custom_templates?: string[]
+    capacity?: number
+    template_errors?: string[] | null
+  }
+  requested_count: number
+  success_count: number
+  failed_count: number
+  skipped_count: number
+  error_summary: string
+  started_at: string | null
+  finished_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface GenerationInput {
+  tool_ids: number[]
+  languages: string[]
+  sample_types: string[]
+  target_count: number
+  custom_templates: string[]
+}
+
+export interface BatchReviewResult {
+  action: string
+  total: number
+  success_count: number
+  failed_count: number
+  results: { id: number; success: boolean; status?: string; error?: string }[]
 }
 
 function qs(params: Record<string, string | number | undefined>): string {
@@ -125,7 +226,8 @@ export const api = {
   createTool: (projectId: number, input: ToolInput) =>
     request<Tool>('POST', `/api/v1/projects/${projectId}/tools`, input),
   updateTool: (id: number, input: ToolInput) => request<Tool>('PUT', `/api/v1/tools/${id}`, input),
-  deleteTool: (id: number) => request<{ id: number; deleted: boolean }>('DELETE', `/api/v1/tools/${id}`),
+  deleteTool: (id: number, force = false) =>
+    request<{ id: number; deleted: boolean; deleted_sample_count: number }>('DELETE', `/api/v1/tools/${id}${force ? '?force=1' : ''}`),
 
   /** 导入 Tools JSON 文本（数组或 {"tools":[...]}），逐条校验并返回明细。 */
   importTools: async (projectId: number, jsonText: string): Promise<ImportResult> => {
@@ -150,6 +252,33 @@ export const api = {
   /** 导出项目全部 Tools 为 OpenAI 风格 JSON 数组。 */
   exportTools: (projectId: number) =>
     request<unknown[]>('GET', `/api/v1/projects/${projectId}/tools/export`),
+
+  createGenerationTask: (projectId: number, input: GenerationInput) =>
+    request<GenerationTask>('POST', `/api/v1/projects/${projectId}/generation-tasks`, input),
+  getGenerationTask: (id: number) => request<GenerationTask>('GET', `/api/v1/generation-tasks/${id}`),
+
+  listSamples: (projectId: number, page: number, pageSize: number, filters: SampleFilters = {}) =>
+    request<ListData<Sample>>(
+      'GET',
+      `/api/v1/projects/${projectId}/samples${qs({
+        page,
+        page_size: pageSize,
+        tool_id: filters.tool_id,
+        status: filters.status,
+        language: filters.language,
+        source: filters.source,
+        sample_type: filters.sample_type,
+        keyword: filters.keyword,
+        conflict: filters.conflict ? 1 : undefined,
+      })}`,
+    ),
+  createSample: (projectId: number, input: SampleInput) =>
+    request<Sample>('POST', `/api/v1/projects/${projectId}/samples`, input),
+  updateSample: (id: number, input: SampleInput) => request<Sample>('PUT', `/api/v1/samples/${id}`, input),
+  deleteSample: (id: number) => request<{ id: number; deleted: boolean }>('DELETE', `/api/v1/samples/${id}`),
+  validateSample: (id: number) => request<Sample>('POST', `/api/v1/samples/${id}/validate`),
+  batchReview: (projectId: number, ids: number[], action: 'approve' | 'reject' | 'revalidate') =>
+    request<BatchReviewResult>('POST', `/api/v1/projects/${projectId}/samples/batch-review`, { ids, action }),
 }
 
 /** 拉取项目全部 Tools（自动翻页），供分组展示。 */
@@ -171,4 +300,50 @@ export function formatTime(iso: string): string {
   if (Number.isNaN(d.getTime())) return iso
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export const languageLabels: Record<string, string> = {
+  zh: '中文',
+  en: '英文',
+  mixed: '中英混合',
+}
+
+export const sampleTypeLabels: Record<string, string> = {
+  standard: '标准命令',
+  colloquial: '口语表达',
+  concise: '简短命令',
+  boundary: '边界值',
+  confusing: '易混淆意图',
+  invalid: '缺参数/无效输入',
+  negative: '负样本',
+}
+
+export const sourceLabels: Record<string, string> = {
+  template: '模板生成',
+  manual: '手动新建',
+  ai: 'AI 生成',
+  import: '导入',
+}
+
+export const statusLabels: Record<string, string> = {
+  draft: '草稿',
+  validated: '已校验',
+  pending_review: '待审核',
+  approved: '已通过',
+  rejected: '已拒绝',
+}
+
+export function statusTagType(status: string): 'success' | 'warning' | 'danger' | 'info' | 'primary' {
+  switch (status) {
+    case 'approved':
+      return 'success'
+    case 'pending_review':
+      return 'warning'
+    case 'rejected':
+      return 'danger'
+    case 'validated':
+      return 'primary'
+    default:
+      return 'info'
+  }
 }

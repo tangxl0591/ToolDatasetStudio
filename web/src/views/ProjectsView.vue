@@ -22,6 +22,8 @@
         <el-table-column prop="name" label="名称" min-width="200" />
         <el-table-column prop="description" label="说明" min-width="300" show-overflow-tooltip />
         <el-table-column prop="tool_count" label="Tool 数" width="100" />
+        <el-table-column prop="sample_count" label="样本数" width="100" />
+        <el-table-column prop="pending_review_count" label="待审核" width="100" />
         <el-table-column label="更新时间" width="170">
           <template #default="{ row }">{{ formatTime(row.updated_at) }}</template>
         </el-table-column>
@@ -150,7 +152,7 @@ async function save() {
 async function confirmDelete(row: Project) {
   try {
     await ElMessageBox.confirm(
-      `确定删除项目「${row.name}」吗？其下 ${row.tool_count} 个 Tool 将一并删除，此操作不可恢复。`,
+      `确定删除项目「${row.name}」吗？其下 ${row.tool_count} 个 Tool、${row.sample_count} 条样本与生成任务将一并删除，此操作不可恢复。`,
       '删除项目',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )

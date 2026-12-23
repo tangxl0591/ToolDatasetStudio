@@ -17,6 +17,44 @@
           <div class="stat-value">{{ stats?.tool_count ?? '—' }}</div>
         </el-card>
       </el-col>
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">样本总数</div>
+          <div class="stat-value">{{ stats?.sample_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">待审核</div>
+          <div class="stat-value">{{ stats?.pending_review_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
+    </el-row>
+    <el-row :gutter="16" class="block">
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">已通过</div>
+          <div class="stat-value">{{ stats?.approved_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">已拒绝</div>
+          <div class="stat-value">{{ stats?.rejected_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">校验失败</div>
+          <div class="stat-value">{{ stats?.validation_failed_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
+      <el-col :span="6">
+        <el-card shadow="never">
+          <div class="stat-label">冲突样本</div>
+          <div class="stat-value">{{ stats?.conflict_count ?? '—' }}</div>
+        </el-card>
+      </el-col>
     </el-row>
 
     <el-card shadow="never" class="block">
@@ -30,6 +68,8 @@
         <el-table-column prop="name" label="名称" min-width="200" />
         <el-table-column prop="description" label="说明" min-width="260" show-overflow-tooltip />
         <el-table-column prop="tool_count" label="Tool 数" width="100" />
+        <el-table-column prop="sample_count" label="样本数" width="100" />
+        <el-table-column prop="pending_review_count" label="待审核" width="100" />
         <el-table-column label="更新时间" width="170">
           <template #default="{ row }">{{ formatTime(row.updated_at) }}</template>
         </el-table-column>

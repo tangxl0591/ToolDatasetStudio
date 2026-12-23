@@ -58,9 +58,14 @@ func (s *Server) listTools(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
+	counts, err := s.toolSampleCounts(tools)
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
 	items := make([]toolDTO, 0, len(tools))
 	for i := range tools {
-		items = append(items, toToolDTO(&tools[i]))
+		items = append(items, toToolDTO(&tools[i], counts[tools[i].ID]))
 	}
 	ok(c, http.StatusOK, listData{Items: items, Total: total, Page: p.Page, PageSize: p.PageSize})
 }
@@ -106,7 +111,7 @@ func (s *Server) createTool(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusCreated, toToolDTO(&tool))
+	ok(c, http.StatusCreated, toToolDTO(&tool, 0))
 }
 
 func (s *Server) getTool(c *gin.Context) {
@@ -118,7 +123,9 @@ func (s *Server) getTool(c *gin.Context) {
 	if !found {
 		return
 	}
-	ok(c, http.StatusOK, toToolDTO(tool))
+	var sampleCount int64
+	_ = s.db.Model(&model.Sample{}).Where("tool_id = ?", id).Count(&sampleCount).Error
+	ok(c, http.StatusOK, toToolDTO(tool, sampleCount))
 }
 
 func (s *Server) updateTool(c *gin.Context) {
@@ -163,7 +170,9 @@ func (s *Server) updateTool(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusOK, toToolDTO(tool))
+	var sampleCount int64
+	_ = s.db.Model(&model.Sample{}).Where("tool_id = ?", id).Count(&sampleCount).Error
+	ok(c, http.StatusOK, toToolDTO(tool, sampleCount))
 }
 
 func (s *Server) deleteTool(c *gin.Context) {
@@ -171,17 +180,65 @@ func (s *Server) deleteTool(c *gin.Context) {
 	if !valid {
 		return
 	}
-	if _, found := s.findTool(c, id); !found {
+	tool, found := s.findTool(c, id)
+	if !found {
 		return
 	}
-	// 第二期起：若有关联样本，需在此提示影响范围（原始文档 4.2）。
-	if err := s.db.Transaction(func(tx *gorm.DB) error {
-		return tx.Delete(&model.Tool{}, id).Error
-	}); err != nil {
+	var sampleCount int64
+	if err := s.db.Model(&model.Sample{}).Where("tool_id = ?", id).Count(&sampleCount).Error; err != nil {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusOK, gin.H{"id": id, "deleted": true})
+	force := c.Query("force") == "1" || c.Query("force") == "true"
+	if sampleCount > 0 && !force {
+		fail(c, http.StatusConflict, CodeConflict,
+			fmt.Sprintf("Tool「%s」有关联样本 %d 条，删除将同时删除这些样本", tool.Name, sampleCount),
+			[]validation.FieldError{{Path: "sample_count", Message: fmt.Sprintf("%d", sampleCount)}})
+		return
+	}
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if sampleCount > 0 {
+			if err := tx.Where("tool_id = ?", id).Delete(&model.Sample{}).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.Delete(&model.Tool{}, id).Error; err != nil {
+			return err
+		}
+		return refreshSampleFlags(tx, tool.ProjectID)
+	})
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
+	ok(c, http.StatusOK, gin.H{"id": id, "deleted": true, "deleted_sample_count": sampleCount})
+}
+
+func (s *Server) toolSampleCounts(tools []model.Tool) (map[uint]int64, error) {
+	counts := map[uint]int64{}
+	if len(tools) == 0 {
+		return counts, nil
+	}
+	ids := make([]uint, len(tools))
+	for i := range tools {
+		ids[i] = tools[i].ID
+	}
+	type row struct {
+		ToolID uint
+		Count  int64
+	}
+	var rows []row
+	err := s.db.Model(&model.Sample{}).
+		Select("tool_id, COUNT(*) AS count").
+		Where("tool_id IN ?", ids).
+		Group("tool_id").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		counts[r.ToolID] = r.Count
+	}
+	return counts, nil
 }
 
 func (s *Server) findTool(c *gin.Context, id uint) (*model.Tool, bool) {

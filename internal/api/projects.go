@@ -25,12 +25,14 @@ func NewServer(db *gorm.DB) *Server { return &Server{db: db} }
 // ---- DTO ----
 
 type projectDTO struct {
-	ID          uint      `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	ToolCount   int64     `json:"tool_count"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID           uint      `json:"id"`
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	ToolCount    int64     `json:"tool_count"`
+	SampleCount  int64     `json:"sample_count"`
+	PendingCount int64     `json:"pending_review_count"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type toolDTO struct {
@@ -40,12 +42,12 @@ type toolDTO struct {
 	Category    string          `json:"category"`
 	Description string          `json:"description"`
 	Parameters  json.RawMessage `json:"parameters"`
-	SampleCount int64           `json:"sample_count"` // 第一期恒为 0，第二期起为真实样本数
+	SampleCount int64           `json:"sample_count"`
 	CreatedAt   time.Time       `json:"created_at"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
-func toToolDTO(t *model.Tool) toolDTO {
+func toToolDTO(t *model.Tool, sampleCount int64) toolDTO {
 	return toolDTO{
 		ID:          t.ID,
 		ProjectID:   t.ProjectID,
@@ -53,7 +55,7 @@ func toToolDTO(t *model.Tool) toolDTO {
 		Category:    t.Category,
 		Description: t.Description,
 		Parameters:  json.RawMessage(t.SchemaJSON),
-		SampleCount: 0,
+		SampleCount: sampleCount,
 		CreatedAt:   t.CreatedAt,
 		UpdatedAt:   t.UpdatedAt,
 	}
@@ -88,9 +90,14 @@ func (s *Server) listProjects(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
+	sampleCounts, pendingCounts, err := s.projectSampleCounts(projects)
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
 	items := make([]projectDTO, 0, len(projects))
 	for i := range projects {
-		items = append(items, projectToDTO(&projects[i], counts[projects[i].ID]))
+		items = append(items, projectToDTO(&projects[i], counts[projects[i].ID], sampleCounts[projects[i].ID], pendingCounts[projects[i].ID]))
 	}
 	ok(c, http.StatusOK, listData{Items: items, Total: total, Page: p.Page, PageSize: p.PageSize})
 }
@@ -122,11 +129,59 @@ func (s *Server) toolCounts(projects []model.Project) (map[uint]int64, error) {
 	return counts, nil
 }
 
-func projectToDTO(p *model.Project, toolCount int64) projectDTO {
+func (s *Server) projectSampleCounts(projects []model.Project) (map[uint]int64, map[uint]int64, error) {
+	sampleCounts := map[uint]int64{}
+	pendingCounts := map[uint]int64{}
+	if len(projects) == 0 {
+		return sampleCounts, pendingCounts, nil
+	}
+	ids := make([]uint, len(projects))
+	for i := range projects {
+		ids[i] = projects[i].ID
+	}
+	type row struct {
+		ProjectID uint
+		Status    string
+		Count     int64
+	}
+	var rows []row
+	err := s.db.Model(&model.Sample{}).
+		Select("project_id, status, COUNT(*) AS count").
+		Where("project_id IN ?", ids).
+		Group("project_id, status").Scan(&rows).Error
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, r := range rows {
+		sampleCounts[r.ProjectID] += r.Count
+		if r.Status == "pending_review" {
+			pendingCounts[r.ProjectID] += r.Count
+		}
+	}
+	return sampleCounts, pendingCounts, nil
+}
+
+func projectToDTO(p *model.Project, toolCount, sampleCount, pendingCount int64) projectDTO {
 	return projectDTO{
 		ID: p.ID, Name: p.Name, Description: p.Description,
-		ToolCount: toolCount, CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+		ToolCount: toolCount, SampleCount: sampleCount, PendingCount: pendingCount,
+		CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
 	}
+}
+
+// projectCounts 返回单个项目的 Tool 数、样本数与待审核数。
+func (s *Server) projectCounts(projectID uint) (int64, int64, int64, error) {
+	var toolCount, sampleCount, pendingCount int64
+	if err := s.db.Model(&model.Tool{}).Where("project_id = ?", projectID).Count(&toolCount).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	if err := s.db.Model(&model.Sample{}).Where("project_id = ?", projectID).Count(&sampleCount).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	if err := s.db.Model(&model.Sample{}).Where("project_id = ? AND status = ?", projectID, "pending_review").Count(&pendingCount).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	return toolCount, sampleCount, pendingCount, nil
 }
 
 func (s *Server) createProject(c *gin.Context) {
@@ -147,7 +202,7 @@ func (s *Server) createProject(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusCreated, projectToDTO(&project, 0))
+	ok(c, http.StatusCreated, projectToDTO(&project, 0, 0, 0))
 }
 
 func (s *Server) getProject(c *gin.Context) {
@@ -159,12 +214,12 @@ func (s *Server) getProject(c *gin.Context) {
 	if !found {
 		return
 	}
-	var count int64
-	if err := s.db.Model(&model.Tool{}).Where("project_id = ?", id).Count(&count).Error; err != nil {
+	toolCount, sampleCount, pendingCount, err := s.projectCounts(id)
+	if err != nil {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusOK, projectToDTO(project, count))
+	ok(c, http.StatusOK, projectToDTO(project, toolCount, sampleCount, pendingCount))
 }
 
 func (s *Server) updateProject(c *gin.Context) {
@@ -194,9 +249,8 @@ func (s *Server) updateProject(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
-	var count int64
-	s.db.Model(&model.Tool{}).Where("project_id = ?", id).Count(&count) //nolint:errcheck
-	ok(c, http.StatusOK, projectToDTO(project, count))
+	toolCount, sampleCount, pendingCount, _ := s.projectCounts(id)
+	ok(c, http.StatusOK, projectToDTO(project, toolCount, sampleCount, pendingCount))
 }
 
 func (s *Server) deleteProject(c *gin.Context) {
@@ -209,6 +263,12 @@ func (s *Server) deleteProject(c *gin.Context) {
 	}
 	// 事务内显式级联删除（外键 ON DELETE CASCADE 为双保险）。
 	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("project_id = ?", id).Delete(&model.Sample{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("project_id = ?", id).Delete(&model.GenerationTask{}).Error; err != nil {
+			return err
+		}
 		if err := tx.Where("project_id = ?", id).Delete(&model.Tool{}).Error; err != nil {
 			return err
 		}
@@ -238,7 +298,7 @@ func (s *Server) findProject(c *gin.Context, id uint) (*model.Project, bool) {
 // ---- 统计 ----
 
 func (s *Server) statsOverview(c *gin.Context) {
-	var projectCount, toolCount int64
+	var projectCount, toolCount, sampleCount int64
 	if err := s.db.Model(&model.Project{}).Count(&projectCount).Error; err != nil {
 		failInternal(c, err)
 		return
@@ -247,8 +307,44 @@ func (s *Server) statsOverview(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
+	if err := s.db.Model(&model.Sample{}).Count(&sampleCount).Error; err != nil {
+		failInternal(c, err)
+		return
+	}
+	statusCounts := map[string]int64{
+		"draft": 0, "validated": 0, "pending_review": 0, "approved": 0, "rejected": 0,
+	}
+	type row struct {
+		Status string
+		Count  int64
+	}
+	var rows []row
+	if err := s.db.Model(&model.Sample{}).
+		Select("status, COUNT(*) AS count").Group("status").Scan(&rows).Error; err != nil {
+		failInternal(c, err)
+		return
+	}
+	for _, r := range rows {
+		statusCounts[r.Status] = r.Count
+	}
+	var validationFailed int64
+	// validation_json 为本系统生成的稳定 JSON，可用 json_extract 统计校验失败数。
+	if err := s.db.Model(&model.Sample{}).
+		Where("json_extract(validation_json, '$.valid') = 0").
+		Count(&validationFailed).Error; err != nil {
+		validationFailed = statusCounts["draft"]
+	}
+	var conflictCount int64
+	_ = s.db.Model(&model.Sample{}).Where("is_conflict = ?", true).Count(&conflictCount).Error
 	ok(c, http.StatusOK, gin.H{
-		"project_count": projectCount,
-		"tool_count":    toolCount,
+		"project_count":           projectCount,
+		"tool_count":              toolCount,
+		"sample_count":            sampleCount,
+		"sample_status_counts":    statusCounts,
+		"pending_review_count":    statusCounts["pending_review"],
+		"approved_count":          statusCounts["approved"],
+		"rejected_count":          statusCounts["rejected"],
+		"validation_failed_count": validationFailed,
+		"conflict_count":          conflictCount,
 	})
 }

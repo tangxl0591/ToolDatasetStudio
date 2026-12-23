@@ -41,6 +41,16 @@ func NewRouter(db *gorm.DB) *gin.Engine {
 		apiGroup.GET("/tools/:id", s.getTool)
 		apiGroup.PUT("/tools/:id", s.updateTool)
 		apiGroup.DELETE("/tools/:id", s.deleteTool)
+
+		apiGroup.POST("/projects/:id/generation-tasks", s.createGenerationTask)
+		apiGroup.GET("/generation-tasks/:id", s.getGenerationTask)
+
+		apiGroup.GET("/projects/:id/samples", s.listSamples)
+		apiGroup.POST("/projects/:id/samples", s.createSample)
+		apiGroup.POST("/projects/:id/samples/batch-review", s.batchReview)
+		apiGroup.PUT("/samples/:id", s.updateSample)
+		apiGroup.DELETE("/samples/:id", s.deleteSample)
+		apiGroup.POST("/samples/:id/validate", s.validateSample)
 	}
 
 	r.NoRoute(spaHandler)

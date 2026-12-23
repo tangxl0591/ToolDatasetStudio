@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-// 第一期仅三个页面：概览 / 项目 / Tools。
+// 第二期页面：概览 / 项目 / Tools / 数据生成 / 样本管理 / 数据审核。
 // 未实现的功能不出现在导航与路由中（禁止假按钮）。
 const router = createRouter({
   history: createWebHistory(),
@@ -13,6 +13,9 @@ const router = createRouter({
       name: 'project-tools',
       component: () => import('@/views/ToolsView.vue'),
     },
+    { path: '/generation', name: 'generation', component: () => import('@/views/GenerationView.vue') },
+    { path: '/samples', name: 'samples', component: () => import('@/views/SamplesView.vue') },
+    { path: '/review', name: 'review', component: () => import('@/views/ReviewView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

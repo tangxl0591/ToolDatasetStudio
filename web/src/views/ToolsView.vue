@@ -202,20 +202,46 @@ function openEdit(row: Tool) {
 }
 
 async function confirmDelete(row: Tool) {
+  const impact =
+    row.sample_count > 0
+      ? `Tool「${row.name}」有关联样本 ${row.sample_count} 条，删除将同时删除这些样本。`
+      : `确定删除 Tool「${row.name}」吗？`
   try {
-    await ElMessageBox.confirm(`确定删除 Tool「${row.name}」吗？此操作不可恢复。`, '删除 Tool', {
+    await ElMessageBox.confirm(`${impact}此操作不可恢复。`, '删除 Tool', {
       type: 'warning',
-      confirmButtonText: '删除',
+      confirmButtonText: row.sample_count > 0 ? '确认级联删除' : '删除',
       cancelButtonText: '取消',
     })
   } catch {
     return
   }
   try {
-    await api.deleteTool(row.id)
+    await api.deleteTool(row.id, row.sample_count > 0)
     ElMessage.success('Tool 已删除')
     await loadTools()
   } catch (e) {
+    // 服务端发现关联样本时返回冲突，二次确认后带 force 重试。
+    if (e instanceof ApiError && e.code === 'CONFLICT') {
+      const count = e.details.find((d) => d.path === 'sample_count')?.message ?? row.sample_count
+      try {
+        await ElMessageBox.confirm(
+          `Tool「${row.name}」有关联样本 ${count} 条，确定连同这些样本一起删除吗？此操作不可恢复。`,
+          '确认级联删除',
+          { type: 'warning', confirmButtonText: '确认级联删除', cancelButtonText: '取消' },
+        )
+      } catch {
+        return
+      }
+      try {
+        await api.deleteTool(row.id, true)
+        ElMessage.success('Tool 及关联样本已删除')
+        await loadTools()
+        return
+      } catch (forceError) {
+        ElMessage.error(forceError instanceof ApiError ? forceError.displayText() : '删除失败')
+        return
+      }
+    }
     ElMessage.error(e instanceof ApiError ? e.displayText() : '删除失败')
   }
 }

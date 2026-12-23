@@ -15,6 +15,18 @@
           <el-icon><Tools /></el-icon>
           <span>Tools</span>
         </el-menu-item>
+        <el-menu-item index="/generation">
+          <el-icon><MagicStick /></el-icon>
+          <span>数据生成</span>
+        </el-menu-item>
+        <el-menu-item index="/samples">
+          <el-icon><List /></el-icon>
+          <span>样本管理</span>
+        </el-menu-item>
+        <el-menu-item index="/review">
+          <el-icon><CircleCheck /></el-icon>
+          <span>数据审核</span>
+        </el-menu-item>
       </el-menu>
       <div class="aside-footer">FunctionGemma<br />微调数据准备</div>
     </el-aside>
@@ -27,7 +39,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { DataBoard, Folder, Tools } from '@element-plus/icons-vue'
+import { CircleCheck, DataBoard, Folder, List, MagicStick, Tools } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const activeMenu = computed(() => {
@@ -35,6 +47,9 @@ const activeMenu = computed(() => {
   if (route.path.startsWith('/projects/') && route.path.endsWith('/tools')) return '/tools'
   if (route.path.startsWith('/projects')) return '/projects'
   if (route.path.startsWith('/tools')) return '/tools'
+  if (route.path.startsWith('/generation')) return '/generation'
+  if (route.path.startsWith('/samples')) return '/samples'
+  if (route.path.startsWith('/review')) return '/review'
   return '/'
 })
 </script>

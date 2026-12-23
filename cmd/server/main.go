@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -47,7 +49,10 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("ToolDatasetStudio 已启动: http://%s", cfg.Addr())
+		log.Printf("ToolDatasetStudio 监听地址: %s", cfg.Addr())
+		for _, url := range accessURLs(cfg.Server.Host, cfg.Server.Port) {
+			log.Printf("访问地址: %s", url)
+		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("服务启动失败: %v", err)
 		}
@@ -69,4 +74,38 @@ func main() {
 		log.Printf("关闭数据库失败: %v", err)
 	}
 	log.Println("已安全退出")
+}
+
+// accessURLs 返回可访问的 URL 列表。监听 0.0.0.0/:: 时枚举本机
+// 非回环 IPv4 地址，方便同网段设备直接照日志里的地址访问。
+func accessURLs(host string, port int) []string {
+	if host != "0.0.0.0" && host != "::" && host != "" {
+		return []string{fmt.Sprintf("http://%s", net.JoinHostPort(host, fmt.Sprint(port)))}
+	}
+	urls := []string{fmt.Sprintf("http://127.0.0.1:%d", port)}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return urls
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipNet.IP.To4()
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			urls = append(urls, fmt.Sprintf("http://%s:%d", ip.String(), port))
+		}
+	}
+	return urls
 }
