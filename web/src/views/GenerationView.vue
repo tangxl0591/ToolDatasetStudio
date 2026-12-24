@@ -14,21 +14,35 @@
       <template #header>模板生成（无需 API Key）</template>
       <el-form label-width="120px">
         <el-form-item label="选择 Tool">
-          <el-select
-            v-model="selectedToolIds"
-            multiple
-            filterable
-            placeholder="可多选；仅生成负样本时可不选"
-            style="width: 100%"
-            :disabled="tools.length === 0"
-          >
-            <el-option
-              v-for="tool in tools"
-              :key="tool.id"
-              :label="`${tool.name}（${tool.category}，已有 ${tool.sample_count} 条样本）`"
-              :value="tool.id"
-            />
-          </el-select>
+          <div class="tool-picker">
+            <el-select
+              v-model="selectedToolIds"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              :max-collapse-tags="3"
+              placeholder="可多选；仅生成负样本时可不选"
+              class="tool-select"
+              :disabled="tools.length === 0"
+            >
+              <el-option-group
+                v-for="group in groupedTools"
+                :key="group.category"
+                :label="`${group.category}（${group.items.length} 个）`"
+              >
+                <el-option
+                  v-for="tool in group.items"
+                  :key="tool.id"
+                  :label="`${tool.name}（已有 ${tool.sample_count} 条样本）`"
+                  :value="tool.id"
+                />
+              </el-option-group>
+            </el-select>
+            <el-button :disabled="tools.length === 0" @click="selectAllTools">全选</el-button>
+            <el-button :disabled="selectedToolIds.length === 0" @click="clearTools">清空</el-button>
+          </div>
+          <div class="tool-count">已选 {{ selectedToolIds.length }} / 共 {{ tools.length }} 个 Tool</div>
           <div v-if="projectId && tools.length === 0" class="hint">
             该项目暂无 Tool，请先到 Tools 页新建或导入；负样本可不选 Tool 直接生成。
           </div>
@@ -135,6 +149,27 @@ const generating = ref(false)
 const error = ref('')
 const task = ref<GenerationTask | null>(null)
 
+// 下拉选项按类别分组，组内保持接口返回顺序。
+const groupedTools = computed(() => {
+  const groups = new Map<string, Tool[]>()
+  for (const tool of tools.value) {
+    const list = groups.get(tool.category) ?? []
+    list.push(tool)
+    groups.set(tool.category, list)
+  }
+  return [...groups.entries()]
+    .sort(([a], [b]) => a.localeCompare(b, 'zh-CN'))
+    .map(([category, items]) => ({ category, items }))
+})
+
+function selectAllTools() {
+  selectedToolIds.value = tools.value.map((t) => t.id)
+}
+
+function clearTools() {
+  selectedToolIds.value = []
+}
+
 const taskStatusLabel = computed(() => {
   switch (task.value?.status) {
     case 'completed':
@@ -167,7 +202,7 @@ function onProjectsLoaded(list: Project[]) {
   projectsLoaded.value = true
 }
 
-async function loadTools() {
+async function loadTools(preserveSelection = false) {
   if (!projectId.value) {
     tools.value = []
     selectedToolIds.value = []
@@ -175,13 +210,20 @@ async function loadTools() {
   }
   try {
     tools.value = await fetchAllTools(projectId.value)
-    selectedToolIds.value = tools.value.map((t) => t.id)
+    if (preserveSelection) {
+      // 生成后刷新样本数时保留用户已选子集，只剔除已不存在的 Tool。
+      const validIds = new Set(tools.value.map((t) => t.id))
+      selectedToolIds.value = selectedToolIds.value.filter((id) => validIds.has(id))
+    } else {
+      // 切换项目默认全选，方便直接生成。
+      selectedToolIds.value = tools.value.map((t) => t.id)
+    }
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载 Tools 失败'
   }
 }
 
-watch(projectId, loadTools)
+watch(projectId, () => loadTools())
 
 async function generate() {
   if (!projectId.value) return
@@ -218,7 +260,7 @@ async function generate() {
     } else {
       ElMessage.error('生成失败，请查看任务说明')
     }
-    await loadTools()
+    await loadTools(true)
   } catch (e) {
     error.value = e instanceof ApiError ? e.displayText() : '生成失败'
   } finally {
@@ -258,6 +300,22 @@ function goReview() {
   font-size: 12px;
   margin-left: 10px;
   line-height: 1.6;
+}
+.tool-picker {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  align-items: center;
+}
+.tool-select {
+  flex: 1;
+  min-width: 0;
+}
+.tool-count {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.6;
+  margin-top: 4px;
 }
 .task-tag {
   margin-left: 10px;
