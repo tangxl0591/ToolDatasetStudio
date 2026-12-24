@@ -10,97 +10,163 @@
       <el-button type="primary" @click="$router.push('/projects')">去创建项目</el-button>
     </el-empty>
 
-    <el-card v-else shadow="never" class="block">
-      <template #header>模板生成（无需 API Key）</template>
-      <el-form label-width="120px">
-        <el-form-item label="选择 Tool">
-          <div class="tool-picker">
-            <el-select
-              v-model="selectedToolIds"
-              multiple
-              filterable
-              collapse-tags
-              collapse-tags-tooltip
-              :max-collapse-tags="3"
-              placeholder="可多选；仅生成负样本时可不选"
-              class="tool-select"
-              :disabled="tools.length === 0"
-            >
-              <el-option-group
-                v-for="group in groupedTools"
-                :key="group.category"
-                :label="`${group.category}（${group.items.length} 个）`"
+    <template v-else>
+      <el-card shadow="never" class="block">
+        <template #header>生成范围（模板与 AI 生成共用）</template>
+        <el-form label-width="120px">
+          <el-form-item label="选择 Tool">
+            <div class="tool-picker">
+              <el-select
+                v-model="selectedToolIds"
+                multiple
+                filterable
+                collapse-tags
+                collapse-tags-tooltip
+                :max-collapse-tags="3"
+                placeholder="可多选；仅生成负样本/拒绝样本时可不选"
+                class="tool-select"
+                :disabled="tools.length === 0"
               >
-                <el-option
-                  v-for="tool in group.items"
-                  :key="tool.id"
-                  :label="`${tool.name}（已有 ${tool.sample_count} 条样本）`"
-                  :value="tool.id"
-                />
-              </el-option-group>
-            </el-select>
-            <el-button :disabled="tools.length === 0" @click="selectAllTools">全选</el-button>
-            <el-button :disabled="selectedToolIds.length === 0" @click="clearTools">清空</el-button>
-          </div>
-          <div class="tool-count">已选 {{ selectedToolIds.length }} / 共 {{ tools.length }} 个 Tool</div>
-          <div v-if="projectId && tools.length === 0" class="hint">
-            该项目暂无 Tool，请先到 Tools 页新建或导入；负样本可不选 Tool 直接生成。
-          </div>
-        </el-form-item>
-        <el-form-item label="语言">
-          <el-checkbox-group v-model="languages">
-            <el-checkbox value="zh">中文</el-checkbox>
-            <el-checkbox value="en">英文</el-checkbox>
-            <el-checkbox value="mixed">中英混合</el-checkbox>
-          </el-checkbox-group>
-        </el-form-item>
-        <el-form-item label="样本类型">
-          <el-checkbox-group v-model="sampleTypes">
-            <el-checkbox value="standard">标准命令</el-checkbox>
-            <el-checkbox value="colloquial">口语表达</el-checkbox>
-            <el-checkbox value="concise">简短命令</el-checkbox>
-            <el-checkbox value="boundary">边界值</el-checkbox>
-            <el-checkbox value="negative">负样本</el-checkbox>
-          </el-checkbox-group>
-          <div class="hint">
-            负样本为无关请求/不支持功能类文本，内部保存为 user + assistant 文本回复；
-            数据集导出时转换为 reject_request 调用（项目需有该 Tool）。
-          </div>
-        </el-form-item>
-        <el-form-item label="目标数量">
-          <el-input-number v-model="targetCount" :min="1" :max="5000" />
-          <span class="hint">模板与参数组合不足时如实报告实际生成数，不重复凑数。</span>
-        </el-form-item>
-        <el-form-item label="自定义模板">
-          <el-input
-            v-model="customTemplatesText"
-            type="textarea"
-            :rows="5"
-            placeholder="每行一条，使用 {参数名} 占位符，例如：&#10;麻烦把 Wi-Fi {enabled} 一下&#10;请将亮度设置为 {level}"
-          />
-          <div class="hint">可用占位符：参数名、{tool_name}、{tool_description}、{category}。布尔参数会渲染为开启/关闭或 on/off。</div>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="generating" :disabled="!projectId" @click="generate">
-            开始生成
-          </el-button>
-          <el-button :disabled="!projectId" @click="goSamples">查看样本</el-button>
-          <el-button :disabled="!projectId" @click="goReview">去审核</el-button>
-        </el-form-item>
-      </el-form>
-    </el-card>
+                <el-option-group
+                  v-for="group in groupedTools"
+                  :key="group.category"
+                  :label="`${group.category}（${group.items.length} 个）`"
+                >
+                  <el-option
+                    v-for="tool in group.items"
+                    :key="tool.id"
+                    :label="`${tool.name}（已有 ${tool.sample_count} 条样本）`"
+                    :value="tool.id"
+                  />
+                </el-option-group>
+              </el-select>
+              <el-button :disabled="tools.length === 0" @click="selectAllTools">全选</el-button>
+              <el-button :disabled="selectedToolIds.length === 0" @click="clearTools">清空</el-button>
+            </div>
+            <div class="tool-count">已选 {{ selectedToolIds.length }} / 共 {{ tools.length }} 个 Tool</div>
+            <div v-if="projectId && tools.length === 0" class="hint-block">
+              该项目暂无 Tool，请先到 Tools 页新建或导入；负样本可不选 Tool 直接生成。
+            </div>
+          </el-form-item>
+          <el-form-item label="语言">
+            <el-checkbox-group v-model="languages">
+              <el-checkbox value="zh">中文</el-checkbox>
+              <el-checkbox value="en">英文</el-checkbox>
+              <el-checkbox value="mixed">中英混合</el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+        </el-form>
+      </el-card>
+
+      <el-card shadow="never" class="block">
+        <template #header>模板生成（无需 API Key）</template>
+        <el-form label-width="120px">
+          <el-form-item label="样本类型">
+            <el-checkbox-group v-model="sampleTypes">
+              <el-checkbox value="standard">标准命令</el-checkbox>
+              <el-checkbox value="colloquial">口语表达</el-checkbox>
+              <el-checkbox value="concise">简短命令</el-checkbox>
+              <el-checkbox value="boundary">边界值</el-checkbox>
+              <el-checkbox value="negative">负样本</el-checkbox>
+            </el-checkbox-group>
+            <div class="hint-block">
+              负样本为无关请求/不支持功能类文本，内部保存为 user + assistant 文本回复；
+              数据集导出时转换为 reject_request 调用（项目需有该 Tool）。
+            </div>
+          </el-form-item>
+          <el-form-item label="目标数量">
+            <el-input-number v-model="targetCount" :min="1" :max="5000" />
+            <span class="hint">模板与参数组合不足时如实报告实际生成数，不重复凑数。</span>
+          </el-form-item>
+          <el-form-item label="自定义模板">
+            <el-input
+              v-model="customTemplatesText"
+              type="textarea"
+              :rows="5"
+              placeholder="每行一条，使用 {参数名} 占位符，例如：&#10;麻烦把 Wi-Fi {enabled} 一下&#10;请将亮度设置为 {level}"
+            />
+            <div class="hint-block">可用占位符：参数名、{tool_name}、{tool_description}、{category}。布尔参数会渲染为开启/关闭或 on/off。</div>
+          </el-form-item>
+          <el-form-item>
+            <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning" @click="generate">
+              开始模板生成
+            </el-button>
+            <el-button :disabled="!projectId" @click="goSamples">查看样本</el-button>
+            <el-button :disabled="!projectId" @click="goReview">去审核</el-button>
+          </el-form-item>
+        </el-form>
+      </el-card>
+
+      <el-card shadow="never" class="block">
+        <template #header>
+          <span>AI 生成（说法更自然多样）</span>
+          <el-tag v-if="aiSettings?.configured" type="success" size="small" class="header-tag">
+            已配置：{{ aiSettings.provider || aiSettings.model }}
+          </el-tag>
+          <el-tag v-else type="warning" size="small" class="header-tag">未配置 AI 服务</el-tag>
+        </template>
+        <el-alert
+          v-if="aiSettings && !aiSettings.configured"
+          type="warning"
+          show-icon
+          :closable="false"
+          class="block"
+          title="尚未配置 AI 服务：请先到「设置」页填写 Base URL 与模型名（DeepSeek 官方接口或 cc-switch 本地代理均可），测试连接成功后再生成。"
+        />
+        <el-form label-width="120px">
+          <el-form-item label="样本类型">
+            <el-checkbox-group v-model="aiSampleTypes">
+              <el-checkbox value="standard">标准命令</el-checkbox>
+              <el-checkbox value="colloquial">口语表达</el-checkbox>
+              <el-checkbox value="concise">简短命令</el-checkbox>
+              <el-checkbox value="boundary">边界值</el-checkbox>
+              <el-checkbox value="confusing">易混淆意图</el-checkbox>
+              <el-checkbox value="clarification" :disabled="!hasClarifyTool">缺参数（澄清）</el-checkbox>
+              <el-checkbox value="rejection" :disabled="!hasRejectTool">不支持请求（拒绝）</el-checkbox>
+            </el-checkbox-group>
+            <div class="hint-block">
+              系统先定目标 Tool 与参数值，AI 只写用户说法，标签不会被 AI 改动。
+              <span v-if="!hasRejectTool">项目中没有 reject_request Tool，拒绝类型不可用；</span>
+              <span v-if="!hasClarifyTool">项目中没有 request_clarification Tool，澄清类型不可用；</span>
+              易混淆意图会挑名称/类别相近的 Tool 对，要求说法带区分信息。
+            </div>
+          </el-form-item>
+          <el-form-item label="目标数量">
+            <el-input-number v-model="aiTargetCount" :min="1" :max="5000" />
+            <span class="hint">按批调用 AI 接口，会消耗额度；失败/重复会如实报告，已成功样本保留。</span>
+          </el-form-item>
+          <el-form-item>
+            <el-button
+              type="primary"
+              :loading="aiRunning"
+              :disabled="!projectId || !aiSettings?.configured"
+              @click="generateAI"
+            >
+              {{ aiRunning ? 'AI 生成中…' : '开始 AI 生成' }}
+            </el-button>
+            <el-button @click="$router.push('/settings')">去设置 AI 服务</el-button>
+          </el-form-item>
+        </el-form>
+      </el-card>
+    </template>
 
     <el-card v-if="task" shadow="never" class="block">
       <template #header>
-        <span>生成任务 #{{ task.id }}</span>
+        <span>生成任务 #{{ task.id }}（{{ task.config.source === 'ai' ? 'AI 生成' : '模板生成' }}）</span>
         <el-tag :type="taskTagType" class="task-tag">{{ taskStatusLabel }}</el-tag>
       </template>
+      <el-progress
+        v-if="task.status === 'running'"
+        :percentage="taskProgress"
+        :stroke-width="14"
+        class="block"
+      />
       <el-descriptions :column="4" border>
         <el-descriptions-item label="目标数量">{{ task.requested_count }}</el-descriptions-item>
         <el-descriptions-item label="成功生成">{{ task.success_count }}</el-descriptions-item>
         <el-descriptions-item label="跳过重复">{{ task.skipped_count }}</el-descriptions-item>
         <el-descriptions-item label="失败">{{ task.failed_count }}</el-descriptions-item>
-        <el-descriptions-item label="候选容量">{{ task.config.capacity ?? '—' }}</el-descriptions-item>
+        <el-descriptions-item v-if="task.config.source !== 'ai'" label="候选容量">{{ task.config.capacity ?? '—' }}</el-descriptions-item>
         <el-descriptions-item label="开始时间">{{ task.started_at ? formatTime(task.started_at) : '—' }}</el-descriptions-item>
         <el-descriptions-item label="完成时间">{{ task.finished_at ? formatTime(task.finished_at) : '—' }}</el-descriptions-item>
       </el-descriptions>
@@ -129,13 +195,20 @@
       <div class="actions">
         <el-button type="primary" @click="goReview">去审核生成的样本</el-button>
         <el-button @click="goSamples">在样本管理中查看</el-button>
+        <el-button
+          v-if="task.config.source === 'ai' && task.status !== 'running' && task.status !== 'completed'"
+          :loading="aiRunning"
+          @click="retryAI"
+        >
+          按原配置重试
+        </el-button>
       </div>
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import {
@@ -143,6 +216,7 @@ import {
   ApiError,
   fetchAllTools,
   formatTime,
+  type AISettings,
   type GenerationTask,
   type Project,
   type Tool,
@@ -162,6 +236,15 @@ const customTemplatesText = ref('')
 const generating = ref(false)
 const error = ref('')
 const task = ref<GenerationTask | null>(null)
+
+const aiSettings = ref<AISettings | null>(null)
+const aiSampleTypes = ref<string[]>(['standard', 'colloquial'])
+const aiTargetCount = ref(100)
+const aiRunning = ref(false)
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
+const hasRejectTool = computed(() => tools.value.some((t) => t.name === 'reject_request'))
+const hasClarifyTool = computed(() => tools.value.some((t) => t.name === 'request_clarification'))
 
 // 下拉选项按类别分组，组内保持接口返回顺序。
 const groupedTools = computed(() => {
@@ -238,6 +321,11 @@ const taskTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
       return 'info'
   }
 })
+const taskProgress = computed(() => {
+  if (!task.value || task.value.requested_count === 0) return 0
+  const done = task.value.success_count + task.value.failed_count + task.value.skipped_count
+  return Math.min(100, Math.round((done / task.value.requested_count) * 100))
+})
 
 function onProjectsLoaded(list: Project[]) {
   projects.value = list
@@ -260,12 +348,37 @@ async function loadTools(preserveSelection = false) {
       // 切换项目默认全选，方便直接生成。
       selectedToolIds.value = tools.value.map((t) => t.id)
     }
+    // control Tool 缺失时剔除不可用的 AI 类型，避免提交后才报错。
+    aiSampleTypes.value = aiSampleTypes.value.filter((t) => {
+      if (t === 'rejection') return hasRejectTool.value
+      if (t === 'clarification') return hasClarifyTool.value
+      return true
+    })
   } catch (e) {
     error.value = e instanceof Error ? e.message : '加载 Tools 失败'
   }
 }
 
 watch(projectId, () => loadTools())
+
+async function loadAISettings() {
+  try {
+    aiSettings.value = await api.getAISettings()
+  } catch {
+    aiSettings.value = null
+  }
+}
+
+function reportTaskResult() {
+  if (!task.value) return
+  if (task.value.status === 'completed') {
+    ElMessage.success(`生成完成：${task.value.success_count} 条样本已进入待审核`)
+  } else if (task.value.status === 'partial') {
+    ElMessage.warning(`部分完成：实际生成 ${task.value.success_count} 条，请查看任务说明`)
+  } else if (task.value.status === 'failed') {
+    ElMessage.error('生成失败，请查看任务说明')
+  }
+}
 
 async function generate() {
   if (!projectId.value) return
@@ -295,18 +408,90 @@ async function generate() {
         .map((line) => line.trim())
         .filter(Boolean),
     })
-    if (task.value.status === 'completed') {
-      ElMessage.success(`生成完成：${task.value.success_count} 条样本已进入待审核`)
-    } else if (task.value.status === 'partial') {
-      ElMessage.warning(`部分完成：实际生成 ${task.value.success_count} 条，请查看任务说明`)
-    } else {
-      ElMessage.error('生成失败，请查看任务说明')
-    }
+    reportTaskResult()
     await loadTools(true)
   } catch (e) {
     error.value = e instanceof ApiError ? e.displayText() : '生成失败'
   } finally {
     generating.value = false
+  }
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+function startPolling(taskId: number) {
+  stopPolling()
+  pollTimer = setInterval(async () => {
+    try {
+      task.value = await api.getGenerationTask(taskId)
+      if (task.value.status !== 'running') {
+        stopPolling()
+        aiRunning.value = false
+        reportTaskResult()
+        await loadTools(true)
+      }
+    } catch {
+      // 轮询失败不打断生成，下个周期再试。
+    }
+  }, 2000)
+}
+
+async function generateAI() {
+  if (!projectId.value) return
+  error.value = ''
+  if (languages.value.length === 0) {
+    error.value = '请至少选择一种语言'
+    return
+  }
+  if (aiSampleTypes.value.length === 0) {
+    error.value = '请至少选择一种 AI 样本类型'
+    return
+  }
+  const needsTools = aiSampleTypes.value.some((t) => t !== 'rejection')
+  if (needsTools && selectedToolIds.value.length === 0) {
+    error.value = '请至少选择一个 Tool（仅生成不支持请求/拒绝样本时可不选）'
+    return
+  }
+  aiRunning.value = true
+  try {
+    task.value = await api.createAIGenerationTask(projectId.value, {
+      tool_ids: selectedToolIds.value,
+      languages: languages.value,
+      sample_types: aiSampleTypes.value,
+      target_count: aiTargetCount.value,
+    })
+    if (task.value.status === 'running') {
+      startPolling(task.value.id)
+    } else {
+      aiRunning.value = false
+      reportTaskResult()
+    }
+  } catch (e) {
+    aiRunning.value = false
+    error.value = e instanceof ApiError ? e.displayText() : 'AI 生成失败'
+  }
+}
+
+async function retryAI() {
+  if (!task.value) return
+  error.value = ''
+  aiRunning.value = true
+  try {
+    task.value = await api.retryGenerationTask(task.value.id)
+    if (task.value.status === 'running') {
+      startPolling(task.value.id)
+    } else {
+      aiRunning.value = false
+      reportTaskResult()
+    }
+  } catch (e) {
+    aiRunning.value = false
+    error.value = e instanceof ApiError ? e.displayText() : '重试失败'
   }
 }
 
@@ -316,6 +501,9 @@ function goSamples() {
 function goReview() {
   if (projectId.value) router.push({ path: '/review', query: { projectId: projectId.value } })
 }
+
+onMounted(loadAISettings)
+onBeforeUnmount(stopPolling)
 </script>
 
 <style scoped>
@@ -343,6 +531,12 @@ function goReview() {
   margin-left: 10px;
   line-height: 1.6;
 }
+.hint-block {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.7;
+  margin-top: 4px;
+}
 .tool-picker {
   display: flex;
   gap: 10px;
@@ -358,6 +552,9 @@ function goReview() {
   font-size: 12px;
   line-height: 1.6;
   margin-top: 4px;
+}
+.header-tag {
+  margin-left: 10px;
 }
 .task-tag {
   margin-left: 10px;

@@ -39,7 +39,7 @@ func Open(cfg *config.Config) (*gorm.DB, error) {
 		log.Printf("警告: SQLite foreign_keys 未开启 (value=%d, err=%v)，级联删除将由应用层事务保证", fk, err)
 	}
 
-	if err := db.AutoMigrate(&model.Project{}, &model.Tool{}, &model.GenerationTask{}, &model.Sample{}, &model.Export{}); err != nil {
+	if err := db.AutoMigrate(&model.Project{}, &model.Tool{}, &model.GenerationTask{}, &model.Sample{}, &model.Export{}, &model.Setting{}); err != nil {
 		return nil, fmt.Errorf("数据库迁移失败: %w", err)
 	}
 	return db, nil

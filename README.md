@@ -171,7 +171,7 @@ journalctl -u tool-dataset-studio -f
 该端口的设备都能查看、修改、删除项目与样本。只在可信局域网内开启，
 不要做公网端口映射；不需要局域网访问时保持默认 `127.0.0.1`。
 
-## 功能（第一、二期 + 数据集导出提前版）
+## 功能（第一、二、三期 + 数据集导出提前版）
 
 - 项目管理：新建 / 编辑 / 删除（二次确认，级联删除其下 Tools）、搜索、分页
 - Tools 管理（项目上下文内）：按类别分组、搜索/类别筛选、新建 / 编辑 / 删除
@@ -194,9 +194,40 @@ journalctl -u tool-dataset-studio -f
 - 负样本：内部保存为 user 文本 + assistant 文本回复（无 tool_calls），
   界面明确标注；数据集导出时转换为 `reject_request` 调用
   （`reason=unsupported_request`，`message` 为原回复文本）
+- AI 生成（OpenAI 兼容接口）：系统先定目标 Tool 与参数值，AI 只写用户说法，
+  标签不被 AI 改动；支持标准/口语/简短/边界/易混淆意图/缺参数（澄清）/
+  不支持请求（拒绝）七种类型，批量请求、有界并发、进度轮询、失败保留
+  已成功样本并可按原配置重试，详见下节
 - 数据集导出（提前版）：审核通过样本按比例+固定种子划分，
   导出 zip 包（tools.json + train/validation/test.jsonl + metadata.json），
   格式可选 OpenAI / FunctionGemma，详见下节
+
+## AI 生成配置
+
+在「设置」页配置 AI 服务（OpenAI Chat Completions 协议），保存后点
+「测试连接」确认可用，再到「数据生成」页的 AI 生成区发起任务。
+API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不写入
+样本、导出包或日志；请勿把 Key 发到聊天或提交到 Git。
+
+两种常见填法：
+
+| 场景 | Base URL | 模型名 | API Key |
+|---|---|---|---|
+| DeepSeek 官方 | `https://api.deepseek.com/v1` | `deepseek-chat` | 填你的 DeepSeek Key |
+| cc-switch 本地代理 | `http://127.0.0.1:15721/v1`（端口以 cc-switch 显示为准） | cc-switch 中配置的模型名 | 代理未开鉴权时留空 |
+
+注意：
+
+- Base URL 末尾斜杠可有可无，不要填到 `/chat/completions`；
+  若测试连接报 404，多半是少了 `/v1` 或模型名与代理配置不一致。
+- 本平台只使用 Chat Completions 接口（`POST {Base URL}/chat/completions`）。
+  若 cc-switch 当前只提供 Responses API，需要先在 cc-switch 里开启
+  OpenAI 兼容（Chat Completions）端点，或改用 DeepSeek 官方接口。
+- 推理模型（如 deepseek-reasoner）可能只返回思考内容，建议用对话模型。
+- 生成策略：系统先定目标 Tool 与参数值（参数均为虚构值），AI 只生成
+  用户说法并按编号返回 JSON；结果经校验、去重、冲突预检后入待审核，
+  来源标记为「AI 生成」。拒绝/澄清样本的目标分别是项目中的
+  `reject_request` / `request_clarification` Tool（缺失时界面禁用对应类型）。
 
 ## 数据集导出
 
@@ -244,7 +275,11 @@ Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式
 | GET | `/projects/{id}/tools/export` | 导出全部 Tools（`format=openai\|functiongemma`，加 `?download=1` 直接下载） |
 | GET/PUT/DELETE | `/tools/{id}` | Tool 读取 / 更新 / 删除（有关联样本时先返回冲突，`?force=1` 级联删除） |
 | POST | `/projects/{id}/generation-tasks` | 创建模板生成任务（同步执行，返回成功/跳过/失败与容量） |
+| POST | `/projects/{id}/ai-generation-tasks` | 创建 AI 生成任务（异步执行，前端轮询进度） |
 | GET | `/generation-tasks/{id}` | 查询生成任务状态与计数 |
+| POST | `/generation-tasks/{id}/retry` | 按原配置重试 AI 生成任务 |
+| GET/PUT | `/settings/ai` | 读取（Key 掩码）/ 保存 AI 服务设置 |
+| POST | `/settings/ai/test` | 测试 AI 连接（最小请求，返回成功与否与中文提示） |
 | GET | `/projects/{id}/samples` | 样本列表（`tool_id/status/language/source/sample_type/keyword/conflict` 筛选、分页） |
 | POST | `/projects/{id}/samples` | 手动新建样本（保存即校验，完全重复返回冲突） |
 | PUT/DELETE | `/samples/{id}` | 编辑（重校验）/ 删除样本 |
@@ -267,8 +302,9 @@ ToolDatasetStudio/
 ├── internal/
 │   ├── api/             # REST API、统一响应、SPA 静态服务
 │   ├── config/          # config.yaml 加载
-│   ├── model/           # GORM 模型（projects / tools / samples / generation_tasks / exports）
-│   ├── generation/      # 模板样本生成引擎
+│   ├── ai/              # OpenAI 兼容接口客户端（DeepSeek / 本地代理）
+│   ├── model/           # GORM 模型（projects / tools / samples / generation_tasks / exports / settings）
+│   ├── generation/      # 模板生成引擎 + AI 生成规划/prompt/解析
 │   ├── storage/         # SQLite 打开与迁移
 │   └── validation/      # 字段、JSON Schema 与样本服务端校验
 ├── web/                 # Vue 3 + TypeScript + Element Plus 前端
@@ -297,14 +333,15 @@ make dev-web                                 # 前端开发服务器 :5173，/ap
 
 ## 已知限制
 
-- AI 生成在第三期实现；当前只有模板生成与手动新建。数据集导出为提前版，
-  第四期再补导出样例预览、Tool 范围细选与全量验收。
-- 负样本导出统一转换为 `reject_request` 调用；`request_clarification`
-  类样本（缺参数追问）暂无专门生成方式，可手动新建该 Tool 的样本。
+- 数据集导出为提前版，第四期再补导出样例预览、Tool 范围细选与全量验收。
+- AI 生成仅支持 OpenAI Chat Completions 协议；只提供 Responses API 的
+  代理需先开启兼容端点。AI 说法质量取决于所用模型，生成后仍需人工审核。
+- 负样本（模板生成）导出统一转换为 `reject_request` 调用；AI 生成的
+  拒绝/澄清样本直接以 `reject_request` / `request_clarification` 为目标。
 - 无登录鉴权；局域网访问（`host: "0.0.0.0"`）只应在可信网段开启，
   不要暴露到公网。
 - 模板生成对布尔/枚举/数值参数覆盖较好；自由文本参数的表达多样性有限，
-  可用自定义模板补充，后续 AI 生成会进一步补齐。
+  可用自定义模板或 AI 生成补充。
 - 表单编辑不支持嵌套对象、组合 Schema（anyOf 等）与含逗号的枚举值，
   这类 Schema 请用 JSON 编辑模式（界面会明确提示，不会静默丢数据）。
 - 不提供 Docker 部署（项目决策），只交付单二进制 + 源码。

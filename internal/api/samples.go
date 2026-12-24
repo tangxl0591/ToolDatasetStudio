@@ -98,6 +98,7 @@ var validLanguages = map[string]bool{"zh": true, "en": true, "mixed": true}
 var validSampleTypes = map[string]bool{
 	"standard": true, "colloquial": true, "concise": true, "boundary": true,
 	"confusing": true, "invalid": true, "negative": true,
+	"clarification": true, "rejection": true,
 }
 var validSampleStatuses = map[string]bool{
 	"draft": true, "validated": true, "pending_review": true,

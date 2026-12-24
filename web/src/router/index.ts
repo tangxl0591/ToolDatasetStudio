@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
-// 页面：概览 / 项目 / Tools / 数据生成 / 样本管理 / 数据审核 / 数据集导出。
+// 页面：概览 / 项目 / Tools / 数据生成 / 样本管理 / 数据审核 / 数据集导出 / 设置。
 // 未实现的功能不出现在导航与路由中（禁止假按钮）。
 const router = createRouter({
   history: createWebHistory(),
@@ -17,6 +17,7 @@ const router = createRouter({
     { path: '/samples', name: 'samples', component: () => import('@/views/SamplesView.vue') },
     { path: '/review', name: 'review', component: () => import('@/views/ReviewView.vue') },
     { path: '/export', name: 'export', component: () => import('@/views/ExportView.vue') },
+    { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

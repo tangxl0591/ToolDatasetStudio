@@ -1772,3 +1772,67 @@ func negativeCandidates(lang string) []Candidate {
 	}
 	return out
 }
+
+// PlanArgumentCombos 返回某 Tool 的参数取值组合（复用模板引擎的
+// pattern/minLength/oneOf 合规取值逻辑），供 AI 生成先定参数、
+// 再让 AI 只写用户说法。boundary 为 true 时取边界值组合。
+func PlanArgumentCombos(tool *model.Tool, boundary bool) []map[string]any {
+	params, groups := parseToolSchema(tool)
+	combos := argumentCombos(params, groups, boundary)
+	if len(combos) == 0 && boundary {
+		// 纯字符串参数的 Tool 没有数值/枚举边界组合，退回普通组合，
+		// 避免空参数导致必填缺失（模板路径靠其他类型覆盖，AI 规划不能缺）。
+		combos = argumentCombos(params, groups, false)
+	}
+	if len(combos) == 0 {
+		return []map[string]any{{}}
+	}
+	return combos
+}
+
+// ParamDescriptions 返回参数名 → 描述（Schema 中 description 字段），
+// 供 AI 生成 prompt 说明参数含义。
+func ParamDescriptions(tool *model.Tool) map[string]string {
+	params, _ := parseToolSchema(tool)
+	out := map[string]string{}
+	for _, p := range params {
+		if desc, ok := p.Schema["description"].(string); ok && desc != "" {
+			out[p.Name] = desc
+		}
+	}
+	return out
+}
+
+// ParamEnumValues 返回某参数的 enum 取值（字符串形式），无 enum 时返回 nil。
+func ParamEnumValues(tool *model.Tool, paramName string) []string {
+	params, _ := parseToolSchema(tool)
+	for _, p := range params {
+		if p.Name != paramName {
+			continue
+		}
+		raw, ok := p.Schema["enum"].([]any)
+		if !ok {
+			return nil
+		}
+		var out []string
+		for _, v := range raw {
+			if s, ok := v.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// RequiredParamNames 返回 Tool 的必填参数名。
+func RequiredParamNames(tool *model.Tool) []string {
+	params, _ := parseToolSchema(tool)
+	var out []string
+	for _, p := range params {
+		if p.Required {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}

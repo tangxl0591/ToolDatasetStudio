@@ -31,6 +31,10 @@
           <el-icon><Download /></el-icon>
           <span>数据集导出</span>
         </el-menu-item>
+        <el-menu-item index="/settings">
+          <el-icon><Setting /></el-icon>
+          <span>设置</span>
+        </el-menu-item>
       </el-menu>
       <div class="aside-footer">FunctionGemma<br />微调数据准备</div>
     </el-aside>
@@ -50,6 +54,7 @@ import {
   Folder,
   List,
   MagicStick,
+  Setting,
   Tools,
 } from '@element-plus/icons-vue'
 
@@ -63,6 +68,7 @@ const activeMenu = computed(() => {
   if (route.path.startsWith('/samples')) return '/samples'
   if (route.path.startsWith('/review')) return '/review'
   if (route.path.startsWith('/export')) return '/export'
+  if (route.path.startsWith('/settings')) return '/settings'
   return '/'
 })
 </script>

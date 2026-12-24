@@ -1,5 +1,5 @@
 // Package model 定义数据库模型。包含 projects、tools、samples、
-// generation_tasks、exports 五张表。
+// generation_tasks、exports、settings 六张表。
 package model
 
 import "time"
@@ -94,4 +94,12 @@ type Export struct {
 	CreatedAt       time.Time `json:"created_at"`
 
 	Project *Project `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
+}
+
+// Setting 是键值形式的本地设置（如 AI 服务配置，含 API Key）。
+// 只保存在本机 SQLite 中，不进导出、不进 Git；API 读取时对密钥做掩码。
+type Setting struct {
+	Key       string    `gorm:"primaryKey;size:100" json:"key"`
+	Value     string    `gorm:"type:text;not null" json:"-"`
+	UpdatedAt time.Time `json:"updated_at"`
 }

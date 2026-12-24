@@ -190,6 +190,43 @@ export interface GenerationInput {
   custom_templates: string[]
 }
 
+export interface AIGenerationInput {
+  tool_ids: number[]
+  languages: string[]
+  sample_types: string[]
+  target_count: number
+}
+
+export interface AISettings {
+  provider: string
+  base_url: string
+  model: string
+  api_key_masked: string
+  has_api_key: boolean
+  timeout_seconds: number
+  concurrency: number
+  configured: boolean
+}
+
+export interface AISettingsInput {
+  provider: string
+  base_url: string
+  model: string
+  /** 留空表示不修改已保存的 Key；clear_api_key 为 true 时清除。 */
+  api_key: string
+  clear_api_key?: boolean
+  timeout_seconds: number
+  concurrency: number
+}
+
+export interface AITestResult {
+  success: boolean
+  message: string
+  reply?: string
+  model?: string
+  latency_ms?: number
+}
+
 export interface BatchReviewResult {
   action: string
   total: number
@@ -309,7 +346,17 @@ export const api = {
 
   createGenerationTask: (projectId: number, input: GenerationInput) =>
     request<GenerationTask>('POST', `/api/v1/projects/${projectId}/generation-tasks`, input),
+  createAIGenerationTask: (projectId: number, input: AIGenerationInput) =>
+    request<GenerationTask>('POST', `/api/v1/projects/${projectId}/ai-generation-tasks`, input),
   getGenerationTask: (id: number) => request<GenerationTask>('GET', `/api/v1/generation-tasks/${id}`),
+  retryGenerationTask: (id: number) =>
+    request<GenerationTask>('POST', `/api/v1/generation-tasks/${id}/retry`),
+
+  getAISettings: () => request<AISettings>('GET', '/api/v1/settings/ai'),
+  updateAISettings: (input: AISettingsInput) =>
+    request<AISettings>('PUT', '/api/v1/settings/ai', input),
+  testAISettings: (input: AISettingsInput) =>
+    request<AITestResult>('POST', '/api/v1/settings/ai/test', input),
 
   listSamples: (projectId: number, page: number, pageSize: number, filters: SampleFilters = {}) =>
     request<ListData<Sample>>(
@@ -381,6 +428,8 @@ export const sampleTypeLabels: Record<string, string> = {
   boundary: '边界值',
   confusing: '易混淆意图',
   invalid: '缺参数/无效输入',
+  clarification: '缺参数（澄清）',
+  rejection: '不支持请求（拒绝）',
   negative: '负样本',
 }
 

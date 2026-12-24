@@ -44,7 +44,13 @@ func NewRouter(db *gorm.DB, exportsDir string) *gin.Engine {
 		apiGroup.DELETE("/tools/:id", s.deleteTool)
 
 		apiGroup.POST("/projects/:id/generation-tasks", s.createGenerationTask)
+		apiGroup.POST("/projects/:id/ai-generation-tasks", s.createAIGenerationTask)
 		apiGroup.GET("/generation-tasks/:id", s.getGenerationTask)
+		apiGroup.POST("/generation-tasks/:id/retry", s.retryGenerationTask)
+
+		apiGroup.GET("/settings/ai", s.getAISettings)
+		apiGroup.PUT("/settings/ai", s.updateAISettings)
+		apiGroup.POST("/settings/ai/test", s.testAISettings)
 
 		apiGroup.GET("/projects/:id/samples", s.listSamples)
 		apiGroup.POST("/projects/:id/samples", s.createSample)

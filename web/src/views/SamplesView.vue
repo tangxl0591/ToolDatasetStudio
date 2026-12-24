@@ -29,6 +29,7 @@
           <el-select v-model="filters.source" placeholder="全部来源" clearable style="width: 140px">
             <el-option label="模板生成" value="template" />
             <el-option label="手动新建" value="manual" />
+            <el-option label="AI 生成" value="ai" />
           </el-select>
           <el-select v-model="filters.sample_type" placeholder="全部类型" clearable style="width: 150px">
             <el-option
