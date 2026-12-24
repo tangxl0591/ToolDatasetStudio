@@ -73,7 +73,10 @@ func Generate(req Request) Result {
 			tool := &req.Tools[i]
 			for _, lang := range req.Languages {
 				cands := toolCandidates(tool, lang, sampleType)
-				key := fmt.Sprintf("tool%d|%s|%s", tool.ID, lang, sampleType)
+				// 桶键以类型|语言在前、补零 Tool ID 在后：排序后轮转的第一圈
+				// 先覆盖全部 Tool，再换语言/类型。目标数量小于桶数时（如 84 个
+				// Tool × 3 语言 × 4 类型、只生成 420 条）也不会只生成前一半 Tool。
+				key := fmt.Sprintf("%s|%s|tool%06d", sampleType, lang, tool.ID)
 				for _, c := range cands {
 					add(key, c)
 				}
@@ -100,7 +103,7 @@ func Generate(req Request) Result {
 				}
 			}
 			for _, c := range cands {
-				add(fmt.Sprintf("tool%d|custom|%s", tool.ID, c.Language), c)
+				add(fmt.Sprintf("custom|%s|tool%06d", c.Language, tool.ID), c)
 			}
 		}
 	}
