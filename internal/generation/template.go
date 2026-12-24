@@ -34,6 +34,9 @@ type Request struct {
 	Languages       []string
 	SampleTypes     []string
 	CustomTemplates []string
+	// ExistingTextHashes 是库中已有样本的「规范化用户文本 → 样本哈希集合」，
+	// 用于冲突预检：同文本映射到不同目标调用的候选直接跳过、不入库。
+	ExistingTextHashes map[string]map[string]bool
 }
 
 // Result 是生成结果：按工具/语言/类型均衡轮转排序的候选池。
@@ -41,6 +44,9 @@ type Result struct {
 	Candidates     []Candidate
 	Capacity       int
 	TemplateErrors []string
+	// SkippedConflicts 是冲突预检跳过的候选数（同文本不同目标调用，
+	// 含与已有样本冲突与批内冲突），这些候选不进入候选池。
+	SkippedConflicts int
 }
 
 const maxPoolSize = 30000
@@ -111,21 +117,39 @@ func Generate(req Request) Result {
 	sort.Strings(bucketKeys)
 	pool := roundRobin(buckets, bucketKeys)
 
-	// 池内按规范化哈希去重（同一文本+同一调用只保留一条）。
+	// 池内去重 + 冲突预检：同一规范化文本只能映射到一个目标调用。
+	// 与已有样本或批内先行候选同文本不同调用的候选直接跳过（计入
+	// SkippedConflicts），不入库让用户在审核页处理；话术已尽量带区分
+	// 动词/对象，仍冲突的通常是自定义模板过泛或 Tool 本身同名近义。
 	seen := map[string]bool{}
+	seenTextHash := map[string]string{}
+	skippedConflicts := 0
 	unique := pool[:0]
 	for _, c := range pool {
-		h := validation.SampleHash(validation.NormalizeText(c.UserText), c.ToolName, c.Arguments, c.AssistantText)
+		normText := validation.NormalizeText(c.UserText)
+		h := validation.SampleHash(normText, c.ToolName, c.Arguments, c.AssistantText)
 		if seen[h] {
 			continue
 		}
+		if existing, ok := req.ExistingTextHashes[normText]; ok && !existing[h] {
+			skippedConflicts++
+			continue
+		}
+		if prevHash, ok := seenTextHash[normText]; ok && prevHash != h {
+			skippedConflicts++
+			continue
+		}
 		seen[h] = true
+		seenTextHash[normText] = h
 		unique = append(unique, c)
 		if len(unique) >= maxPoolSize {
 			break
 		}
 	}
-	return Result{Candidates: unique, Capacity: len(unique), TemplateErrors: templateErrors}
+	return Result{
+		Candidates: unique, Capacity: len(unique),
+		TemplateErrors: templateErrors, SkippedConflicts: skippedConflicts,
+	}
 }
 
 func roundRobin(buckets map[string][]Candidate, keys []string) []Candidate {
@@ -148,6 +172,7 @@ func roundRobin(buckets map[string][]Candidate, keys []string) []Candidate {
 
 type paramInfo struct {
 	Name     string
+	ToolName string // 所属 Tool 名，用于按场景选假值（如 press_key 的 key）
 	Schema   map[string]any
 	Required bool
 	Domain   []any // nil 表示可选参数的「省略」哨兵由 omit 标记区分
@@ -156,12 +181,21 @@ type paramInfo struct {
 
 var omitSentinel = &struct{ omit bool }{true}
 
-func parseParams(tool *model.Tool) []paramInfo {
+// branchGroup 是顶层 oneOf/anyOf 中「required 分支」型约束：
+// 每个分支只声明 required 参数（如 install_apk 的 apk_id / apk_path 二选一）。
+// 生成时只填被选分支的 required 参数，不填其他分支的专有参数，
+// 避免两个分支同时满足导致 oneOf 校验失败。
+type branchGroup struct {
+	branches [][]string
+}
+
+// parseToolSchema 解析 Tool 的参数定义与 oneOf/anyOf required 分支组。
+func parseToolSchema(tool *model.Tool) ([]paramInfo, []branchGroup) {
 	var schema map[string]any
 	dec := json.NewDecoder(strings.NewReader(tool.SchemaJSON))
 	dec.UseNumber()
 	if err := dec.Decode(&schema); err != nil {
-		return nil
+		return nil, nil
 	}
 	props, _ := schema["properties"].(map[string]any)
 	required := map[string]bool{}
@@ -183,14 +217,73 @@ func parseParams(tool *model.Tool) []paramInfo {
 		if sub == nil {
 			sub = map[string]any{}
 		}
-		p := paramInfo{Name: name, Schema: sub, Required: required[name]}
+		p := paramInfo{Name: name, ToolName: tool.Name, Schema: sub, Required: required[name]}
 		p.Domain = domainFor(p)
 		if !p.Required {
 			p.HasOmit = true
 		}
 		params = append(params, p)
 	}
-	return params
+	return params, parseBranchGroups(schema, props, required)
+}
+
+// parseBranchGroups 提取可处理的 oneOf/anyOf 分支组。
+// 只处理分支仅含 required（及 type/title/description）的简单形态；
+// 分支带其他约束（如 properties、not）时整组放弃，保持原有生成行为，
+// 校验失败如实报告，不硬凑。
+func parseBranchGroups(schema, props map[string]any, topRequired map[string]bool) []branchGroup {
+	var groups []branchGroup
+	for _, key := range []string{"oneOf", "anyOf"} {
+		rawList, ok := schema[key].([]any)
+		if !ok || len(rawList) == 0 {
+			continue
+		}
+		group := branchGroup{}
+		usable := true
+		for _, raw := range rawList {
+			branch, ok := raw.(map[string]any)
+			if !ok {
+				usable = false
+				break
+			}
+			for k := range branch {
+				if k != "required" && k != "type" && k != "title" && k != "description" {
+					usable = false
+					break
+				}
+			}
+			if !usable {
+				break
+			}
+			reqList, ok := branch["required"].([]any)
+			if !ok || len(reqList) == 0 {
+				usable = false
+				break
+			}
+			var names []string
+			fillable := true
+			for _, r := range reqList {
+				name, ok := r.(string)
+				if !ok {
+					fillable = false
+					break
+				}
+				if _, exists := props[name]; !exists && !topRequired[name] {
+					// 分支要求未定义的参数，模板生成无从填值，该分支不可选。
+					fillable = false
+					break
+				}
+				names = append(names, name)
+			}
+			if fillable {
+				group.branches = append(group.branches, names)
+			}
+		}
+		if usable && len(group.branches) > 0 {
+			groups = append(groups, group)
+		}
+	}
+	return groups
 }
 
 func schemaNumber(schema map[string]any, key string) (float64, bool) {
@@ -215,6 +308,12 @@ func domainFor(p paramInfo) []any {
 	}
 	if def, ok := schema["default"]; ok {
 		// 有默认值时仍补充同类型常见值，保证表达多样性。
+		// 字符串默认值先按 pattern/长度约束修正，避免默认值本身不合规。
+		if s, isStr := def.(string); isStr {
+			if fixed := constrainStrings(p, []string{s}); len(fixed) > 0 {
+				def = fixed[0]
+			}
+		}
 		rest := domainByType(p)
 		out := []any{def}
 		for _, v := range rest {
@@ -240,7 +339,7 @@ func domainByType(p paramInfo) []any {
 	case "array":
 		itemSchema, _ := schema["items"].(map[string]any)
 		if itemSchema != nil {
-			item := paramInfo{Name: p.Name, Schema: itemSchema}
+			item := paramInfo{Name: p.Name, ToolName: p.ToolName, Schema: itemSchema}
 			if vals := domainFor(item); len(vals) > 0 {
 				return []any{[]any{}, []any{vals[0]}}
 			}
@@ -252,7 +351,8 @@ func domainByType(p paramInfo) []any {
 		if examples, ok := schema["examples"].([]any); ok && len(examples) > 0 {
 			return examples
 		}
-		return []any{"test"}
+		// 无 type 时按字符串假值池取值并尊重 pattern/长度约束。
+		return constrainStrings(p, stringPool(p))
 	}
 }
 
@@ -329,31 +429,451 @@ func stepOf(integer bool) float64 {
 
 func stringDomain(p paramInfo) []any {
 	if examples, ok := p.Schema["examples"].([]any); ok && len(examples) > 0 {
-		return examples
+		// examples 也要过 pattern/长度约束；全部不合规时退回假值池。
+		var strs []string
+		allStr := true
+		for _, e := range examples {
+			s, ok := e.(string)
+			if !ok {
+				allStr = false
+				break
+			}
+			strs = append(strs, s)
+		}
+		if allStr {
+			if fixed := constrainStrings(p, strs); len(fixed) > 0 {
+				return fixed
+			}
+		} else {
+			return examples
+		}
 	}
+	return constrainStrings(p, stringPool(p))
+}
+
+// nameTokens 把参数名拆成小写词元，避免子串误判（如 hidden 含 id、description 含 ip）。
+func nameTokens(name string) map[string]bool {
+	tokens := map[string]bool{}
+	for _, tok := range strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}) {
+		tokens[tok] = true
+	}
+	return tokens
+}
+
+// stringPool 按参数名（及所属 Tool）给出语义合理的假值池。
+// 全部为虚构值：包名用 example 域、密码为占位假密码、MAC/路径均为示例。
+func stringPool(p paramInfo) []string {
 	name := strings.ToLower(p.Name)
+	tok := nameTokens(p.Name)
+	tool := strings.ToLower(p.ToolName)
 	switch {
-	case strings.Contains(name, "ssid") || strings.Contains(name, "wifi") || strings.Contains(name, "network"):
-		return []any{"OfficeWiFi", "HomeWiFi", "Warehouse-5G"}
-	case strings.Contains(name, "device") || strings.Contains(name, "serial") || strings.Contains(name, "id"):
-		return []any{"PDA-001", "PDA-002"}
-	case strings.Contains(name, "mode"):
-		return []any{"auto", "manual"}
-	case strings.Contains(name, "name"):
-		return []any{"device-01", "scanner-01"}
-	case strings.Contains(name, "path") || strings.Contains(name, "file"):
-		return []any{"/data/export.json", "/sdcard/data.txt"}
-	case strings.Contains(name, "url"):
-		return []any{"https://example.com/api"}
-	case strings.Contains(name, "code") || strings.Contains(name, "barcode"):
-		return []any{"6901234567890", "ABC12345"}
+	case tok["bssid"] || (tok["mac"] && !strings.Contains(name, "random")):
+		return []string{"AA:BB:CC:DD:EE:FF", "02:1A:2B:3C:4D:5E", "5C:3C:27:8A:19:F0"}
+	case tok["passphrase"] || tok["password"] || tok["passwd"] || tok["secret"]:
+		return []string{"password123", "WifiPass2024", "warehouse888", "Pda@2024wifi"}
+	case tok["pin"]:
+		return []string{"123456", "888888", "202401"}
+	case tok["permission"]:
+		return []string{"android.permission.CAMERA", "android.permission.ACCESS_FINE_LOCATION",
+			"android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.BLUETOOTH_CONNECT"}
+	case name == "package_or_component":
+		return []string{"com.example.app", "com.newland.pda",
+			"com.example.app/com.example.app.MainActivity"}
+	case tok["package"]:
+		return []string{"com.example.app", "com.newland.pda", "org.example.scanner", "com.example.warehouse"}
+	case tok["component"]:
+		return []string{"com.example.app/com.example.app.MainActivity",
+			"com.newland.pda/com.newland.pda.HomeActivity",
+			"org.example.scanner/org.example.scanner.ScanService"}
+	case tok["apk"] && tok["path"]:
+		return []string{"/sdcard/Download/app.apk", "/sdcard/Download/pda-update.apk",
+			"/data/local/tmp/update.apk"}
+	case tok["apk"]:
+		return []string{"app_update_01", "pda_scanner_v2", "warehouse_app"}
+	case tok["path"] || tok["file"] || tok["dir"] || tok["directory"] || tok["folder"]:
+		switch {
+		case strings.Contains(tool, "screenshot"):
+			return []string{"/sdcard/Pictures/screenshot.png", "/sdcard/Download/screen.png"}
+		case strings.Contains(tool, "record"):
+			return []string{"/sdcard/Movies/screen_record.mp4", "/sdcard/Download/record.mp4"}
+		default:
+			return []string{"/sdcard/Download/export.json", "/sdcard/Download/data.txt",
+				"/data/local/tmp/file.bin"}
+		}
+	case tok["uri"]:
+		return []string{"content://com.example.provider/items",
+			"content://settings/system", "content://com.newland.pda/records"}
+	case tok["url"]:
+		return []string{"https://example.com/api", "https://example.com/download/update.json"}
+	case tok["ip"]:
+		return []string{"192.168.1.100", "10.0.0.8", "172.16.0.20"}
+	case tok["ssid"] || (tok["network"] && tok["name"]) || tok["wifi"]:
+		return []string{"OfficeWiFi", "HomeWiFi", "Warehouse-5G"}
+	case tok["user"] && tok["name"], name == "username":
+		return []string{"operator01", "picker02", "warehouse_user"}
+	case tok["key"]:
+		switch {
+		case strings.Contains(tool, "media"):
+			return []string{"play_pause", "next", "previous", "stop"}
+		case strings.Contains(tool, "raw_setting") || strings.Contains(tool, "setting"):
+			return []string{"screen_brightness", "wifi_on", "bluetooth_on", "stay_on_while_plugged_in"}
+		default: // press_key 等按键类
+			return []string{"HOME", "BACK", "RECENT", "VOLUME_UP", "VOLUME_DOWN", "POWER"}
+		}
+	case tok["property"]:
+		return []string{"persist.sys.timezone", "ro.product.model", "persist.vendor.scanner.mode"}
+	case tok["operation"]:
+		return []string{"android:camera", "android:record_audio", "android:fine_location"}
+	case tok["message"]:
+		switch {
+		case strings.Contains(tool, "clarification"):
+			return []string{"请补充缺失的信息，例如目标应用或参数值。", "该请求存在歧义，请确认具体要执行的操作。"}
+		case strings.Contains(tool, "reject"):
+			return []string{"抱歉，该请求不受支持。", "抱歉，当前设备无法执行该操作。"}
+		default:
+			return []string{"操作已完成。", "请确认后重试。"}
+		}
+	case tok["where"]:
+		return []string{"_id = 1", "name LIKE ?", "status = 0"}
+	case tok["projection"]:
+		return []string{"name,size", "_id,name", "name,modified_date"}
+	case tok["device"] || tok["serial"]:
+		return []string{"PDA-001", "PDA-002"}
+	case tok["id"]:
+		// 字符串型 ID 多为小写标识（apk_id/intent_id/service_id 等），
+		// 不能用 PDA-001 这类大写带连字符的值，会违反小写 pattern。
+		switch {
+		case strings.Contains(name, "intent"):
+			return []string{"intent_open_settings", "intent_scan_barcode", "intent_sync_data"}
+		case strings.Contains(name, "service"):
+			return []string{"service_sync", "service_scanner", "service_upload"}
+		default:
+			return []string{"item_001", "record_2024_01", "task_alpha"}
+		}
+	case tok["mode"]:
+		return []string{"auto", "manual"}
+	case tok["name"]:
+		return []string{"device-01", "scanner-01"}
+	case tok["code"] || tok["barcode"]:
+		return []string{"6901234567890", "ABC12345"}
+	case tok["value"]:
+		return []string{"1", "0", "auto"}
 	default:
-		return []any{"test", "example"}
+		return []string{"test", "example"}
+	}
+}
+
+// patternPool 按 pattern 特征推导合规假值池，作为参数名启发式失效时的兜底。
+// 只识别简单形态；识别不了返回 nil，保持原候选并由校验如实报告失败。
+func patternPool(pattern string) []string {
+	switch {
+	case strings.Contains(pattern, "[0-9A-Fa-f]") && strings.Contains(pattern, ":"):
+		return []string{"AA:BB:CC:DD:EE:FF", "02:1A:2B:3C:4D:5E"}
+	case strings.HasPrefix(pattern, "^/"):
+		// 形如 ^/[^\r\n]*\.apk$：提取扩展名拼示例路径。
+		if m := regexp.MustCompile(`\\\.([A-Za-z0-9]+)\$`).FindStringSubmatch(pattern); m != nil {
+			return []string{"/sdcard/Download/file." + m[1]}
+		}
+		return []string{"/sdcard/Download/file"}
+	case strings.Contains(pattern, `\.`) && strings.Contains(pattern, "[A-Za-z]"):
+		// 点分标识（包名/权限名类）。
+		return []string{"com.example.app", "android.permission.CAMERA", "org.example.tool"}
+	case strings.HasPrefix(pattern, "^[a-z]"):
+		return []string{"item_001", "app_update_01", "task_alpha"}
+	case strings.Contains(pattern, "@"):
+		return []string{"user@example.com", "operator@example.org"}
+	case strings.HasPrefix(pattern, "^[0-9]"):
+		return []string{"123456", "20240101"}
+	default:
+		return nil
+	}
+}
+
+// formatPool 按 JSON Schema format 给出合规假值；未知 format 返回 nil。
+func formatPool(format string) []string {
+	switch format {
+	case "email":
+		return []string{"user@example.com", "operator@example.org"}
+	case "ipv4":
+		return []string{"192.168.1.100", "10.0.0.8"}
+	case "ipv6":
+		return []string{"2001:db8::1", "fe80::1"}
+	case "uri", "uri-reference", "iri":
+		return []string{"content://com.example.provider/items", "https://example.com/api"}
+	case "hostname":
+		return []string{"pda-01.example.com", "warehouse.local"}
+	case "date-time":
+		return []string{"2026-12-24T10:00:00Z"}
+	case "date":
+		return []string{"2026-12-24"}
+	case "time":
+		return []string{"10:00:00"}
+	case "uuid":
+		return []string{"123e4567-e89b-12d3-a456-426614174000"}
+	default:
+		return nil
+	}
+}
+
+// constrainStrings 把候选字符串修正到满足 Schema 的 pattern/minLength/maxLength/format：
+// 太短时尝试合规补足、太长时尝试截断，每种变体都实际校验后才保留。
+// 候选全部无法合规时依次尝试 format 池、pattern 特征池；
+// 仍无合规值则原样返回候选（校验失败如实报告，不硬凑）。
+func constrainStrings(p paramInfo, candidates []string) []any {
+	if out := filterCompliant(p, candidates); len(out) > 0 {
+		return out
+	}
+	if format, ok := p.Schema["format"].(string); ok {
+		if out := filterCompliant(p, formatPool(format)); len(out) > 0 {
+			return out
+		}
+	}
+	if pattern, ok := p.Schema["pattern"].(string); ok {
+		if out := filterCompliant(p, patternPool(pattern)); len(out) > 0 {
+			return out
+		}
+	}
+	out := make([]any, len(candidates))
+	for i, c := range candidates {
+		out[i] = c
+	}
+	return out
+}
+
+// filterCompliant 返回候选及其长度修正变体中满足全部字符串约束的值（去重、限量）。
+func filterCompliant(p paramInfo, candidates []string) []any {
+	var pattern *regexp.Regexp
+	if raw, ok := p.Schema["pattern"].(string); ok && raw != "" {
+		// pattern 编译失败说明 Schema 本身有问题，交给校验环节报告，这里不拦截。
+		pattern, _ = regexp.Compile(raw)
+	}
+	minLen, hasMin := schemaNumber(p.Schema, "minLength")
+	maxLen, hasMax := schemaNumber(p.Schema, "maxLength")
+	format, _ := p.Schema["format"].(string)
+
+	compliant := func(s string) bool {
+		n := float64(len([]rune(s)))
+		if hasMin && n < minLen {
+			return false
+		}
+		if hasMax && n > maxLen {
+			return false
+		}
+		if pattern != nil && !pattern.MatchString(s) {
+			return false
+		}
+		return formatOK(format, s)
+	}
+
+	seen := map[string]bool{}
+	var out []any
+	add := func(s string) {
+		if s == "" || seen[s] || !compliant(s) {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	for _, c := range candidates {
+		add(c)
+		n := len([]rune(c))
+		if hasMin && float64(n) < minLen {
+			need := int(minLen) - n
+			// 多种补足方式逐一试：纯数字/字母后缀对多数 pattern 友好，
+			// 分隔符后缀适合标识类；哪种合规用哪种。
+			add(c + strings.Repeat("0", need))
+			add(c + strings.Repeat("a", need))
+			add(c + strings.Repeat("1", need))
+			if need >= 2 {
+				add(c + "-" + strings.Repeat("1", need-1))
+				add(c + "_" + strings.Repeat("1", need-1))
+			}
+			add(c + strings.Repeat("12345678", need/8+1)[:need])
+		}
+		if hasMax && float64(n) > maxLen && maxLen >= 1 {
+			truncated := string([]rune(c)[:int(maxLen)])
+			add(truncated)
+			add(strings.TrimRight(truncated, ".-_/:"))
+		}
+		if len(out) >= 6 {
+			break
+		}
+	}
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
+}
+
+// formatOK 做常见 format 的粗校验；未知 format 不拦截（校验环节以 jsonschema 为准）。
+func formatOK(format, s string) bool {
+	switch format {
+	case "email":
+		return strings.Contains(s, "@") && strings.Contains(s, ".")
+	case "ipv4":
+		parts := strings.Split(s, ".")
+		if len(parts) != 4 {
+			return false
+		}
+		for _, part := range parts {
+			if part == "" || len(part) > 3 {
+				return false
+			}
+			for _, r := range part {
+				if !unicode.IsDigit(r) {
+					return false
+				}
+			}
+		}
+		return true
+	case "uri", "uri-reference", "iri":
+		return strings.Contains(s, "://") || strings.HasPrefix(s, "/")
+	default:
+		return true
 	}
 }
 
 // argumentCombos 系统化枚举参数组合（笛卡尔积，过大时等距抽样保持覆盖）。
-func argumentCombos(params []paramInfo, boundaryOnly bool) []map[string]any {
+// 存在 oneOf/anyOf required 分支组时，按分支轮换生成：每种分支选择只填
+// 被选分支的 required 参数、排除其他分支专有参数，分支间交错排列以便
+// 前段候选就覆盖两种分支。组合按实际参数个数升序排列：只含必填参数的
+// 组合在前（话术更自然），可选参数越多的越靠后。
+func argumentCombos(params []paramInfo, groups []branchGroup, boundaryOnly bool) []map[string]any {
+	if len(groups) == 0 {
+		combos := cartesianCombos(params, boundaryOnly)
+		sortCombosByArgCount(combos)
+		return combos
+	}
+	// 分支专有参数：出现在某分支 required 中、但不是顶层必填。
+	branchParams := map[string]bool{}
+	for _, g := range groups {
+		for _, branch := range g.branches {
+			for _, name := range branch {
+				branchParams[name] = true
+			}
+		}
+	}
+	for _, p := range params {
+		if p.Required {
+			delete(branchParams, p.Name)
+		}
+	}
+	// 分支选择笛卡尔积（组数通常为 1；过多时截断）。
+	choices := [][]int{{}}
+	for _, g := range groups {
+		var next [][]int
+		for _, prefix := range choices {
+			for bi := range g.branches {
+				next = append(next, append(append([]int(nil), prefix...), bi))
+			}
+		}
+		choices = next
+		if len(choices) > 16 {
+			choices = choices[:16]
+			break
+		}
+	}
+	perChoice := make([][]map[string]any, len(choices))
+	for ci, choice := range choices {
+		included := map[string]bool{}
+		for gi, bi := range choice {
+			if gi >= len(groups) {
+				break
+			}
+			for _, name := range groups[gi].branches[bi] {
+				included[name] = true
+			}
+		}
+		var effective []paramInfo
+		for _, p := range params {
+			if branchParams[p.Name] && !included[p.Name] {
+				continue // 其他分支专有参数不填，避免 oneOf 双分支同时满足
+			}
+			if included[p.Name] {
+				p.Required = true
+				p.HasOmit = false
+			}
+			effective = append(effective, p)
+		}
+		perChoice[ci] = cartesianCombos(effective, boundaryOnly)
+	}
+	// 分支间交错 + 去重，保证前段候选覆盖各分支。
+	const maxCombos = 1024
+	seen := map[string]bool{}
+	var combos []map[string]any
+	for i := 0; len(combos) < maxCombos; i++ {
+		added := false
+		for _, list := range perChoice {
+			if i >= len(list) {
+				continue
+			}
+			added = true
+			key := comboKey(list[i])
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			combos = append(combos, list[i])
+			if len(combos) >= maxCombos {
+				break
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	sortCombosByArgCount(combos)
+	return combos
+}
+
+func comboKey(args map[string]any) string {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return fmt.Sprint(args)
+	}
+	return string(raw)
+}
+
+func sortCombosByArgCount(combos []map[string]any) {
+	sort.SliceStable(combos, func(i, j int) bool {
+		return len(combos[i]) < len(combos[j])
+	})
+}
+
+// rotateCombos 按语言/类型对组合做确定性轮转偏移：各桶不再都从第一个
+// 组合开始，oneOf 两分支与可选参数组合能在小批量生成时就被覆盖到。
+// 偏移窗口限于「最少参数个数 +1」以内的前 16 个组合，避免一上来就是
+// 塞满可选参数的长话术。
+func rotateCombos(combos []map[string]any, lang, sampleType string) []map[string]any {
+	if len(combos) <= 1 {
+		return combos
+	}
+	minCount := len(combos[0])
+	window := 0
+	for window < len(combos) && window < 16 && len(combos[window]) <= minCount+1 {
+		window++
+	}
+	if window <= 1 {
+		return combos
+	}
+	hash := 0
+	for _, r := range lang + "|" + sampleType {
+		hash = hash*31 + int(r)
+	}
+	offset := ((hash % window) + window) % window
+	if offset == 0 {
+		return combos
+	}
+	out := make([]map[string]any, 0, len(combos))
+	out = append(out, combos[offset:]...)
+	out = append(out, combos[:offset]...)
+	return out
+}
+
+// cartesianCombos 对单个参数集做笛卡尔积枚举（过大时等距抽样保持覆盖）。
+func cartesianCombos(params []paramInfo, boundaryOnly bool) []map[string]any {
 	if len(params) == 0 {
 		return []map[string]any{{}}
 	}
@@ -445,11 +965,12 @@ func toFloat(v any) float64 {
 // ---- 句式生成 ----
 
 func toolCandidates(tool *model.Tool, lang, sampleType string) []Candidate {
-	params := parseParams(tool)
-	combos := argumentCombos(params, sampleType == "boundary")
+	params, groups := parseToolSchema(tool)
+	combos := argumentCombos(params, groups, sampleType == "boundary")
 	if len(combos) == 0 {
 		return nil
 	}
+	combos = rotateCombos(combos, lang, sampleType)
 	type scored struct {
 		c     Candidate
 		score int
@@ -497,52 +1018,157 @@ func phrasesFor(tool *model.Tool, params []paramInfo, args map[string]any, lang,
 }
 
 // clauseVariants 生成动词短语变体（不带礼貌包装）。
+// 话术必须带能区分 Tool 的动作词与对象（如 enable/disable、
+// list Wi-Fi scan results / list saved Wi-Fi networks），
+// 否则同文本会映射到不同目标调用，形成无法审核通过的冲突样本。
 func clauseVariants(tool *model.Tool, params []paramInfo, args map[string]any, lang, sampleType string) []string {
-	objZh, objEn := objectLabels(tool)
+	action := parseToolAction(tool)
 	if len(args) == 0 {
-		return noArgClauses(tool, objZh, objEn, lang)
+		return noArgClauses(action, lang)
 	}
-	// 单布尔参数：开关类句式最自然。
+	// 单布尔参数：开关类句式最自然，对象用完整对象短语区分
+	//（如 set_wifi 与 set_wifi_scan_always_available 对象不同）。
 	if len(params) == 1 && len(args) == 1 {
 		p := params[0]
 		if typ, _ := p.Schema["type"].(string); typ == "boolean" {
 			on, _ := args[p.Name].(bool)
-			return boolClauses(objZh, objEn, on, lang)
+			return boolClauses(action.objectZh, action.objectEn, on, lang)
 		}
 	}
-	// 一般情况：每个参数一条子句，组合成完整指令；变体来自子句措辞轮换。
-	perParam := make([][]string, 0, len(args))
+	paramByName := map[string]paramInfo{}
+	for _, p := range params {
+		paramByName[p.Name] = p
+	}
 	names := make([]string, 0, len(args))
 	for name := range args {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	paramByName := map[string]paramInfo{}
-	for _, p := range params {
-		paramByName[p.Name] = p
+
+	// SSID 类工具保留自然的连接/添加句式，动词区分 connect 与 add。
+	if ssidVal, ok := args["ssid"]; ok && (action.verbEn == "connect" || action.verbEn == "add") {
+		rest := make([]string, 0, len(names))
+		for _, name := range names {
+			if name != "ssid" {
+				rest = append(rest, name)
+			}
+		}
+		return ssidClauses(action, displayValue(ssidVal),
+			paramDetails(paramByName, args, rest, sampleType), lang)
 	}
+
+	details := paramDetails(paramByName, args, names, sampleType)
+	switch lang {
+	case "en":
+		return []string{
+			action.phraseEn() + " with " + strings.Join(details.en, ", "),
+			action.phraseEn() + ": " + strings.Join(details.en, ", "),
+		}
+	case "mixed":
+		return []string{
+			action.phraseEn() + "，" + strings.Join(details.zh, "，"),
+			action.verbZh + " " + action.objectEn + "，" + strings.Join(details.en, ", "),
+		}
+	default: // zh
+		out := []string{action.phraseZh() + "，" + strings.Join(details.zh, "，")}
+		if action.objectZh != "" && action.verbZh != "" {
+			out = append(out, "把"+action.objectZh+action.verbZh+"，"+strings.Join(details.zh, "，"))
+		}
+		return out
+	}
+}
+
+type paramDetailSet struct{ en, zh []string }
+
+// paramDetails 把参数取值渲染成中英文明细片段（如 "package name com.example.app" /
+// "应用包名为“com.example.app”"）。
+func paramDetails(paramByName map[string]paramInfo, args map[string]any, names []string, sampleType string) paramDetailSet {
+	var out paramDetailSet
 	for _, name := range names {
-		perParam = append(perParam, paramClauses(tool, paramByName[name], args[name], objZh, objEn, lang, sampleType))
-	}
-	maxVariants := 0
-	for _, v := range perParam {
-		if len(v) > maxVariants {
-			maxVariants = len(v)
+		p := paramByName[name]
+		value := args[name]
+		labelEn := strings.ReplaceAll(p.Name, "_", " ")
+		labelZh := paramLabelZh(p.Name)
+		typ, _ := p.Schema["type"].(string)
+		switch {
+		case typ == "boolean":
+			on, _ := value.(bool)
+			en, zh := "off", "关闭"
+			if on {
+				en, zh = "on", "开启"
+			}
+			out.en = append(out.en, labelEn+" "+en)
+			out.zh = append(out.zh, labelZh+"为"+zh)
+		case typ == "integer" || typ == "number":
+			unitZh, unitEn := unitFor(p)
+			detailEn := labelEn + " " + displayValue(value) + unitEn
+			detailZh := labelZh + "为" + displayValue(value) + unitZh
+			if sampleType == "boundary" {
+				if maxV, ok := schemaNumber(p.Schema, "maximum"); ok && toFloat(value) == maxV {
+					detailEn += " (maximum)"
+					detailZh += "（最大值）"
+				}
+				if minV, ok := schemaNumber(p.Schema, "minimum"); ok && toFloat(value) == minV {
+					detailEn += " (minimum)"
+					detailZh += "（最小值）"
+				}
+			}
+			out.en = append(out.en, detailEn)
+			out.zh = append(out.zh, detailZh)
+		default:
+			if _, isEnum := p.Schema["enum"]; isEnum {
+				out.en = append(out.en, labelEn+" "+displayValue(value))
+				out.zh = append(out.zh, labelZh+"为"+enumLabelZh(value))
+			} else {
+				out.en = append(out.en, labelEn+" "+displayValue(value))
+				out.zh = append(out.zh, labelZh+"为“"+displayValue(value)+"”")
+			}
 		}
-	}
-	joiner := "，"
-	if lang == "en" {
-		joiner = " and "
-	}
-	var out []string
-	for vi := 0; vi < maxVariants; vi++ {
-		parts := make([]string, len(perParam))
-		for i, variants := range perParam {
-			parts[i] = variants[vi%len(variants)]
-		}
-		out = append(out, strings.Join(parts, joiner))
 	}
 	return out
+}
+
+func ssidClauses(action toolAction, ssid string, rest paramDetailSet, lang string) []string {
+	suffixEn, suffixZh := "", ""
+	if len(rest.en) > 0 {
+		suffixEn = " with " + strings.Join(rest.en, ", ")
+		suffixZh = "，" + strings.Join(rest.zh, "，")
+	}
+	switch lang {
+	case "en":
+		if action.verbEn == "add" {
+			return []string{
+				"add the Wi-Fi network named " + ssid + suffixEn,
+				"save the Wi-Fi network " + ssid + suffixEn,
+			}
+		}
+		return []string{
+			"connect to the Wi-Fi network named " + ssid + suffixEn,
+			"join the Wi-Fi network " + ssid + suffixEn,
+		}
+	case "mixed":
+		if action.verbEn == "add" {
+			return []string{
+				"添加名为 " + ssid + " 的 Wi-Fi 网络" + suffixZh,
+				"add Wi-Fi network " + ssid + suffixEn,
+			}
+		}
+		return []string{
+			"连接到名为 " + ssid + " 的 Wi-Fi 网络" + suffixZh,
+			"connect 到 " + ssid + " 这个 Wi-Fi" + suffixZh,
+		}
+	default:
+		if action.verbEn == "add" {
+			return []string{
+				"添加名为“" + ssid + "”的无线网络" + suffixZh,
+				"新增无线网络“" + ssid + "”" + suffixZh,
+			}
+		}
+		return []string{
+			"连接到名为“" + ssid + "”的无线网络" + suffixZh,
+			"连接无线网络“" + ssid + "”" + suffixZh,
+		}
+	}
 }
 
 func boolClauses(objZh, objEn string, on bool, lang string) []string {
@@ -565,152 +1191,243 @@ func boolClauses(objZh, objEn string, on bool, lang string) []string {
 	}
 }
 
-func noArgClauses(tool *model.Tool, objZh, objEn, lang string) []string {
-	name := strings.ToLower(tool.Name)
-	isQuery := strings.HasPrefix(name, "get_") || strings.HasPrefix(name, "check_") ||
-		strings.HasPrefix(name, "query_") || strings.HasPrefix(name, "read_")
+// noArgClauses 无参数 Tool 的话术：动词+完整对象（如 list Wi-Fi scan results /
+// 列出Wi-Fi扫描结果），不再退化成 run Wi-Fi 这类无法区分目标的说法。
+func noArgClauses(action toolAction, lang string) []string {
 	switch lang {
 	case "en":
-		if isQuery {
-			return []string{"check the " + objEn + " status", "show me the " + objEn + " status", "get the " + objEn + " status"}
+		out := []string{action.phraseEn()}
+		if action.objectEn != "" && action.verbEn != "" {
+			out = append(out, action.verbEn+" the "+action.objectEn)
 		}
-		return []string{"run " + objEn, "execute " + objEn}
+		return out
 	case "mixed":
-		if isQuery {
-			return []string{"查看 " + objEn + " 状态", "check 一下 " + objEn + " 状态", "get " + objEn + " 状态"}
+		return []string{
+			action.phraseEn(),
+			action.verbZh + " " + action.objectEn,
 		}
-		return []string{"执行 " + objEn, "run 一下 " + objEn}
 	default:
-		if isQuery {
-			return []string{"查看" + objZh + "状态", "查询" + objZh + "状态", "看看" + objZh + "现在什么状态"}
+		out := []string{action.phraseZh()}
+		if action.objectZh != "" && action.verbZh != "" {
+			out = append(out, "把"+action.objectZh+action.verbZh+"一下")
 		}
-		return []string{"执行" + objZh, "运行" + objZh}
+		return out
 	}
 }
 
-func paramClauses(tool *model.Tool, p paramInfo, value any, objZh, objEn, lang, sampleType string) []string {
-	typ, _ := p.Schema["type"].(string)
-	labelZh := paramLabelZh(p.Name)
-	labelEn := strings.ReplaceAll(p.Name, "_", " ")
-	display := displayValue(value)
-	displayZh := enumLabelZh(value)
+// ---- Tool 动作解析（动词 + 对象） ----
 
-	if typ == "boolean" {
-		on, _ := value.(bool)
-		return boolClauses(objZh, objEn, on, lang)
+type toolAction struct {
+	verbEn, verbZh     string
+	objectEn, objectZh string
+}
+
+func (a toolAction) phraseEn() string {
+	if a.objectEn == "" {
+		return a.verbEn
 	}
-	if _, isEnum := p.Schema["enum"]; isEnum {
-		switch lang {
-		case "en":
-			return []string{
-				fmt.Sprintf("set the %s %s to %s", objEn, labelEn, display),
-				fmt.Sprintf("switch the %s %s to %s", objEn, labelEn, display),
-				fmt.Sprintf("change the %s %s to %s", objEn, labelEn, display),
-			}
-		case "mixed":
-			return []string{
-				fmt.Sprintf("把 %s 的 %s 切到 %s", objEn, labelEn, display),
-				fmt.Sprintf("将 %s %s 设置为 %s", objEn, labelEn, display),
-				fmt.Sprintf("switch %s %s to %s", objEn, labelEn, display),
-			}
-		default:
-			target := objZh + labelZh
-			if labelZh == "模式" || labelZh == "状态" {
-				target = objZh + labelZh
-			}
-			return []string{
-				fmt.Sprintf("把%s切换到%s", target, displayZh),
-				fmt.Sprintf("将%s设置为%s", target, displayZh),
-				fmt.Sprintf("把%s调成%s", target, displayZh),
+	if a.verbEn == "" {
+		return a.objectEn
+	}
+	return a.verbEn + " " + a.objectEn
+}
+
+func (a toolAction) phraseZh() string {
+	if a.objectZh == "" {
+		return a.verbZh
+	}
+	return a.verbZh + a.objectZh
+}
+
+// toolVerbs 是 Tool 名动词前缀表（多词动词在前，匹配时取最长）。
+var toolVerbs = []struct{ prefix, en, zh string }{
+	{"force_stop", "force stop", "强制停止"},
+	{"power_off", "power off", "关闭"},
+	{"turn_on", "turn on", "打开"},
+	{"turn_off", "turn off", "关闭"},
+	{"set", "set", "设置"},
+	{"get", "get", "查看"},
+	{"list", "list", "列出"},
+	{"enable", "enable", "启用"},
+	{"disable", "disable", "禁用"},
+	{"allow", "allow", "允许"},
+	{"disallow", "disallow", "禁止"},
+	{"open", "open", "打开"},
+	{"close", "close", "关闭"},
+	{"start", "start", "启动"},
+	{"stop", "stop", "停止"},
+	{"clear", "clear", "清除"},
+	{"kill", "kill", "结束"},
+	{"install", "install", "安装"},
+	{"uninstall", "uninstall", "卸载"},
+	{"grant", "grant", "授予"},
+	{"revoke", "revoke", "撤销"},
+	{"connect", "connect", "连接"},
+	{"forget", "forget", "忘记"},
+	{"add", "add", "添加"},
+	{"remove", "remove", "删除"},
+	{"create", "create", "创建"},
+	{"switch", "switch", "切换"},
+	{"lock", "lock", "锁定"},
+	{"unlock", "unlock", "解锁"},
+	{"record", "record", "录制"},
+	{"take", "take", "拍摄"},
+	{"adjust", "adjust", "调整"},
+	{"dispatch", "dispatch", "发送"},
+	{"broadcast", "broadcast", "广播"},
+	{"delete", "delete", "删除"},
+	{"write", "write", "写入"},
+	{"read", "read", "读取"},
+	{"reset", "reset", "重置"},
+	{"expand", "expand", "展开"},
+	{"collapse", "collapse", "收起"},
+	{"hang", "hang", "挂起"},
+	{"reboot", "reboot", "重启"},
+	{"restart", "restart", "重启"},
+	{"press", "press", "按下"},
+	{"check", "check", "检查"},
+	{"query", "query", "查询"},
+	{"update", "update", "更新"},
+	{"show", "show", "显示"},
+	{"hide", "hide", "隐藏"},
+	{"block", "block", "屏蔽"},
+	{"unblock", "unblock", "解除屏蔽"},
+	{"run", "run", "运行"},
+	{"execute", "execute", "执行"},
+	{"fetch", "fetch", "获取"},
+	{"send", "send", "发送"},
+	{"change", "change", "更改"},
+}
+
+// objectWordZh 是对象词元的中文译法；未收录的词元保留英文，
+// 保证话术仍带区分信息而不是被抹掉。
+var objectWordZh = map[string]string{
+	"wifi": "Wi-Fi", "wi": "Wi-Fi", "fi": "", "scanner": "扫描头",
+	"bluetooth": "蓝牙", "brightness": "亮度", "volume": "音量",
+	"flashlight": "手电筒", "torch": "手电筒", "gps": "GPS",
+	"location": "定位", "mobile": "移动", "data": "数据",
+	"airplane": "飞行", "mode": "模式", "screen": "屏幕",
+	"battery": "电池", "nfc": "NFC", "hotspot": "热点",
+	"camera": "摄像头", "microphone": "麦克风", "speaker": "扬声器",
+	"vibration": "振动", "rssi": "信号强度", "app": "应用",
+	"apps": "应用", "package": "应用包", "component": "组件",
+	"permission": "权限", "permissions": "权限", "notification": "通知",
+	"listener": "监听", "assistant": "助手", "statusbar": "状态栏",
+	"flags": "标志", "flag": "标志", "scan": "扫描", "results": "结果",
+	"result": "结果", "saved": "已保存", "networks": "网络",
+	"network": "网络", "status": "状态", "device": "设备",
+	"system": "系统", "server": "服务器", "user": "用户",
+	"users": "用户", "current": "当前", "background": "后台",
+	"networking": "联网", "uid": "UID", "standby": "待机",
+	"bucket": "分组", "inactive": "不活跃", "ops": "操作权限",
+	"op": "操作权限", "property": "属性", "raw": "原始",
+	"setting": "设置", "settings": "设置", "intent": "Intent",
+	"service": "服务", "activity": "Activity", "key": "按键",
+	"media": "媒体", "bubbles": "气泡", "dnd": "勿扰",
+	"adaptive": "自适应", "power": "电源", "saver": "节省",
+	"low": "低电量", "stay": "保持", "awake": "唤醒",
+	"while": "", "charging": "充电时", "always": "常开",
+	"available": "", "rotation": "旋转", "timeout": "超时",
+	"screenshot": "截图", "content": "内容", "apk": "APK",
+	"quick": "快捷", "tiles": "磁贴", "tile": "磁贴",
+	"expand": "展开", "collapse": "收起", "lock": "锁定",
+	"record": "录制", "stream": "音频流", "level": "等级",
+	"percent": "百分比", "seconds": "秒数", "second": "秒",
+	"duration": "时长", "name": "名称", "id": "ID",
+	"enabled": "", "state": "状态", "type": "类型",
+	"auto": "自动", "rotate": "旋转", "display": "显示",
+	"density": "密度", "size": "尺寸", "density_override": "密度覆盖",
+	"overrides": "覆盖", "override": "覆盖", "density_overrides": "密度覆盖",
+}
+
+var objectWordEn = map[string]string{
+	"wifi": "Wi-Fi", "uid": "UID", "apk": "APK", "dnd": "DND",
+	"id": "ID", "gps": "GPS", "nfc": "NFC", "usb": "USB",
+	"ip": "IP", "mac": "MAC", "ssid": "SSID",
+}
+
+// parseToolAction 从 Tool 名提取动词与对象短语。
+// 例：enable_app → enable/启用 + app/应用；
+// list_wifi_scan_results → list/列出 + Wi-Fi scan results/Wi-Fi扫描结果；
+// content_query → query/查询 + content/内容（后缀动词）。
+func parseToolAction(tool *model.Tool) toolAction {
+	name := strings.ToLower(tool.Name)
+	tokens := strings.FieldsFunc(name, func(r rune) bool { return r == '_' || r == '-' })
+	if len(tokens) == 0 {
+		return toolAction{objectEn: tool.Name, objectZh: tool.Name}
+	}
+	verbEn, verbZh := "", ""
+	objectTokens := tokens
+	matched := false
+	for _, v := range toolVerbs {
+		parts := strings.Split(v.prefix, "_")
+		if len(tokens) > len(parts) && equalTokens(tokens[:len(parts)], parts) {
+			verbEn, verbZh = v.en, v.zh
+			objectTokens = tokens[len(parts):]
+			matched = true
+			break
+		}
+	}
+	if !matched && len(tokens) >= 2 {
+		// 后缀动词形态：content_query / content_update。
+		last := tokens[len(tokens)-1]
+		for _, v := range toolVerbs {
+			if v.prefix == last && (last == "query" || last == "update") {
+				verbEn, verbZh = v.en, v.zh
+				objectTokens = tokens[:len(tokens)-1]
+				matched = true
+				break
 			}
 		}
 	}
-	if typ == "integer" || typ == "number" {
-		unitZh, unitEn := unitFor(p)
-		boundaryWordZh, boundaryWordEn := "", ""
-		if sampleType == "boundary" {
-			if maxV, ok := schemaNumber(p.Schema, "maximum"); ok && toFloat(value) == maxV {
-				boundaryWordZh, boundaryWordEn = "最大值", "maximum"
-			}
-			if minV, ok := schemaNumber(p.Schema, "minimum"); ok && toFloat(value) == minV {
-				boundaryWordZh, boundaryWordEn = "最小值", "minimum"
-			}
+	// 去掉尾部 enabled/state 噪声词（set_scanner_enabled → scanner）。
+	for len(objectTokens) > 1 {
+		last := objectTokens[len(objectTokens)-1]
+		if last == "enabled" || last == "state" {
+			objectTokens = objectTokens[:len(objectTokens)-1]
+			continue
 		}
-		targetZh := objZh
-		if labelZh != "数值" && labelZh != "等级" && !strings.Contains(objZh, labelZh) {
-			targetZh = objZh + labelZh
+		break
+	}
+	enWords := make([]string, 0, len(objectTokens))
+	var zhBuilder strings.Builder
+	for _, tok := range objectTokens {
+		if mapped, ok := objectWordEn[tok]; ok {
+			enWords = append(enWords, mapped)
+		} else {
+			enWords = append(enWords, tok)
 		}
-		switch lang {
-		case "en":
-			out := []string{
-				fmt.Sprintf("set the %s %s to %s%s", objEn, labelEn, display, unitEn),
-				fmt.Sprintf("adjust the %s %s to %s%s", objEn, labelEn, display, unitEn),
-				fmt.Sprintf("change the %s %s to %s%s", objEn, labelEn, display, unitEn),
-			}
-			if boundaryWordEn != "" {
-				out = append(out, fmt.Sprintf("set the %s %s to the %s (%s%s)", objEn, labelEn, boundaryWordEn, display, unitEn))
-			}
-			return out
-		case "mixed":
-			out := []string{
-				fmt.Sprintf("把 %s 的 %s 调到 %s%s", objEn, labelEn, display, unitEn),
-				fmt.Sprintf("set %s %s to %s%s", objEn, labelEn, display, unitEn),
-				fmt.Sprintf("将 %s %s 设置为 %s%s", objEn, labelEn, display, unitEn),
-			}
-			if boundaryWordZh != "" {
-				out = append(out, fmt.Sprintf("把 %s 调到%s %s%s", objEn, boundaryWordZh, display, unitEn))
-			}
-			return out
-		default:
-			out := []string{
-				fmt.Sprintf("把%s调到%s%s", targetZh, display, unitZh),
-				fmt.Sprintf("将%s设置为%s%s", targetZh, display, unitZh),
-				fmt.Sprintf("把%s调整为%s%s", targetZh, display, unitZh),
-			}
-			if boundaryWordZh != "" {
-				out = append(out, fmt.Sprintf("把%s调到%s（%s%s）", targetZh, boundaryWordZh, display, unitZh))
-			}
-			return out
+		if mapped, ok := objectWordZh[tok]; ok {
+			zhBuilder.WriteString(mapped)
+		} else {
+			zhBuilder.WriteString(tok)
 		}
 	}
-	// 字符串 / 数组 / 对象等
-	lowerName := strings.ToLower(p.Name)
-	if strings.Contains(lowerName, "ssid") || strings.Contains(lowerName, "network") {
-		switch lang {
-		case "en":
-			return []string{
-				fmt.Sprintf("connect to the Wi-Fi network named %s", display),
-				fmt.Sprintf("join the Wi-Fi network %s", display),
-			}
-		case "mixed":
-			return []string{
-				fmt.Sprintf("连接到名为 %s 的 Wi-Fi 网络", display),
-				fmt.Sprintf("connect 到 %s 这个 Wi-Fi", display),
-			}
-		default:
-			return []string{
-				fmt.Sprintf("连接到名为“%s”的无线网络", display),
-				fmt.Sprintf("连接无线网络“%s”", display),
-			}
+	action := toolAction{
+		verbEn: verbEn, verbZh: verbZh,
+		objectEn: strings.Join(enWords, " "),
+		objectZh: zhBuilder.String(),
+	}
+	if action.objectZh == "" {
+		action.objectZh = action.objectEn
+	}
+	if !matched {
+		// 无可识别动词时整名即动作短语，保证仍可区分。
+		action.verbEn, action.verbZh = "", ""
+	}
+	return action
+}
+
+func equalTokens(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
-	switch lang {
-	case "en":
-		return []string{
-			fmt.Sprintf("set the %s %s to %s", objEn, labelEn, display),
-			fmt.Sprintf("change the %s %s to %s", objEn, labelEn, display),
-		}
-	case "mixed":
-		return []string{
-			fmt.Sprintf("把 %s 的 %s 设置为 %s", objEn, labelEn, display),
-			fmt.Sprintf("set %s %s to %s", objEn, labelEn, display),
-		}
-	default:
-		return []string{
-			fmt.Sprintf("把%s设置为“%s”", labelZh, display),
-			fmt.Sprintf("将%s改成“%s”", labelZh, display),
-		}
-	}
+	return true
 }
 
 // wrapClause 按样本类型给动词短语加礼貌/口语包装。
@@ -774,64 +1491,6 @@ func capitalize(s string) string {
 
 // ---- 名称与标签推断 ----
 
-var objectLabelMap = []struct{ key, zh, en string }{
-	{"wifi", "Wi-Fi", "Wi-Fi"},
-	{"wi_fi", "Wi-Fi", "Wi-Fi"},
-	{"scanner", "扫描头", "scanner"},
-	{"bluetooth", "蓝牙", "Bluetooth"},
-	{"brightness", "屏幕亮度", "screen brightness"},
-	{"volume", "音量", "volume"},
-	{"flashlight", "手电筒", "flashlight"},
-	{"torch", "手电筒", "flashlight"},
-	{"gps", "GPS 定位", "GPS"},
-	{"location", "定位", "location"},
-	{"mobile_data", "移动数据", "mobile data"},
-	{"airplane", "飞行模式", "airplane mode"},
-	{"screen", "屏幕", "screen"},
-	{"battery", "电池", "battery"},
-	{"nfc", "NFC", "NFC"},
-	{"hotspot", "热点", "hotspot"},
-	{"camera", "摄像头", "camera"},
-	{"microphone", "麦克风", "microphone"},
-	{"speaker", "扬声器", "speaker"},
-	{"vibration", "振动", "vibration"},
-	{"do_not_disturb", "勿扰模式", "do not disturb mode"},
-	{"rssi", "信号强度", "signal strength"},
-}
-
-var verbPrefixes = []string{
-	"set_", "get_", "enable_", "disable_", "turn_on_", "turn_off_",
-	"check_", "query_", "read_", "open_", "close_", "start_", "stop_",
-	"switch_", "change_", "adjust_",
-}
-
-func objectLabels(tool *model.Tool) (string, string) {
-	name := strings.ToLower(tool.Name)
-	for _, item := range objectLabelMap {
-		if strings.Contains(name, item.key) {
-			return item.zh, item.en
-		}
-	}
-	base := name
-	for _, prefix := range verbPrefixes {
-		if strings.HasPrefix(base, prefix) {
-			base = strings.TrimPrefix(base, prefix)
-			break
-		}
-	}
-	base = strings.TrimSuffix(base, "_enabled")
-	base = strings.TrimSuffix(base, "_state")
-	readable := strings.ReplaceAll(base, "_", " ")
-	if readable == "" {
-		readable = strings.ReplaceAll(name, "_", " ")
-	}
-	zh := readable
-	if tool.Category != "" && hasHan(tool.Category) {
-		zh = tool.Category
-	}
-	return zh, readable
-}
-
 func hasHan(s string) bool {
 	for _, r := range s {
 		if unicode.Is(unicode.Han, r) {
@@ -849,6 +1508,20 @@ var paramLabelMap = map[string]string{
 	"name": "名称", "count": "数量", "percent": "百分比",
 	"percentage": "百分比", "speed": "速度", "temperature": "温度",
 	"channel": "频道", "type": "类型", "format": "格式",
+	"package_name": "应用包名", "package_or_component": "应用包名或组件",
+	"component": "组件", "permission": "权限", "passphrase": "密码",
+	"bssid": "BSSID", "security": "安全类型", "hidden": "是否隐藏",
+	"metered": "是否计量", "mac_randomization": "MAC随机化",
+	"apk_id": "APK标识", "apk_path": "APK路径", "target_path": "目标路径",
+	"duration_seconds": "时长（秒）", "user_name": "用户名",
+	"user_id": "用户ID", "user_type": "用户类型", "key": "键名",
+	"property": "属性名", "namespace": "命名空间", "operation": "操作",
+	"stream": "音频流", "direction": "方向", "seconds": "秒数",
+	"rotation": "旋转方向", "bucket": "待机分组", "preference": "偏好值",
+	"inactive": "是否不活跃", "uid": "UID", "network_id": "网络ID",
+	"intent_id": "Intent标识", "service_id": "服务标识", "uri": "URI",
+	"projection": "投影列", "where": "查询条件", "values": "更新值",
+	"flags": "标志", "reason": "原因", "message": "消息",
 }
 
 func paramLabelZh(name string) string {
@@ -919,8 +1592,8 @@ func displayValue(v any) string {
 var placeholderPattern = regexp.MustCompile(`\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 func customCandidates(tool *model.Tool, templates []string, sampleType string) ([]Candidate, []string) {
-	params := parseParams(tool)
-	combos := argumentCombos(params, false)
+	params, groups := parseToolSchema(tool)
+	combos := argumentCombos(params, groups, false)
 	paramNames := map[string]bool{}
 	for _, p := range params {
 		paramNames[p.Name] = true

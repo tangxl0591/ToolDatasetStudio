@@ -107,11 +107,25 @@
       <el-alert
         v-if="task.error_summary"
         type="warning"
-        :title="task.error_summary"
         show-icon
         :closable="false"
         class="block-top"
-      />
+      >
+        <template #title>
+          <div class="summary-lines">
+            <div v-for="(line, i) in visibleSummaryLines" :key="i">{{ line }}</div>
+            <el-button
+              v-if="summaryLines.length > summaryPreviewCount"
+              link
+              type="primary"
+              size="small"
+              @click="summaryExpanded = !summaryExpanded"
+            >
+              {{ summaryExpanded ? '收起' : `展开全部（共 ${summaryLines.length} 条）` }}
+            </el-button>
+          </div>
+        </template>
+      </el-alert>
       <div class="actions">
         <el-button type="primary" @click="goReview">去审核生成的样本</el-button>
         <el-button @click="goSamples">在样本管理中查看</el-button>
@@ -169,6 +183,34 @@ function selectAllTools() {
 function clearTools() {
   selectedToolIds.value = []
 }
+
+// 失败/跳过摘要按行折叠：默认只显示前 2 条，可展开全部，避免文字墙。
+// 旧任务的摘要是单行长文本，同样截断预览。
+const summaryPreviewCount = 2
+const summaryExpanded = ref(false)
+const summaryLines = computed(() => {
+  const raw = task.value?.error_summary ?? ''
+  if (!raw) return []
+  const lines = raw.split('\n').map((s) => s.trim()).filter(Boolean)
+  if (lines.length === 1 && lines[0].length > 200) {
+    return [lines[0].slice(0, 200) + '…', lines[0]]
+  }
+  return lines
+})
+const visibleSummaryLines = computed(() => {
+  if (summaryExpanded.value) {
+    // 旧单行长文本展开时只显示完整原文，不重复预览行。
+    const lines = summaryLines.value
+    return lines.length === 2 && lines[0].endsWith('…') ? [lines[1]] : lines
+  }
+  return summaryLines.value.slice(0, summaryPreviewCount)
+})
+watch(
+  () => task.value?.id,
+  () => {
+    summaryExpanded.value = false
+  },
+)
 
 const taskStatusLabel = computed(() => {
   switch (task.value?.status) {
@@ -324,5 +366,9 @@ function goReview() {
   margin-top: 16px;
   display: flex;
   gap: 10px;
+}
+.summary-lines {
+  line-height: 1.7;
+  word-break: break-word;
 }
 </style>

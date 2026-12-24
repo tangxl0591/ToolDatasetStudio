@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -928,16 +927,22 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 		return
 	}
 
-	// 已有样本哈希集合，用于去重计数。
+	// 已有样本哈希集合，用于去重计数；同时构建「规范化文本 → 哈希集合」
+	// 供生成引擎做冲突预检（同文本不同目标调用的候选不入库）。
 	existing := map[string]bool{}
-	var hashes []string
+	existingTextHashes := map[string]map[string]bool{}
+	var existingSamples []model.Sample
 	if err := s.db.Model(&model.Sample{}).Where("project_id = ?", projectID).
-		Pluck("normalized_hash", &hashes).Error; err != nil {
+		Select("normalized_text", "normalized_hash").Find(&existingSamples).Error; err != nil {
 		failInternal(c, err)
 		return
 	}
-	for _, h := range hashes {
-		existing[h] = true
+	for _, s := range existingSamples {
+		existing[s.NormalizedHash] = true
+		if existingTextHashes[s.NormalizedText] == nil {
+			existingTextHashes[s.NormalizedText] = map[string]bool{}
+		}
+		existingTextHashes[s.NormalizedText][s.NormalizedHash] = true
 	}
 	toolByID := map[uint]*model.Tool{}
 	for i := range tools {
@@ -946,7 +951,7 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 
 	result := generation.Generate(generation.Request{
 		Tools: tools, Languages: languages, SampleTypes: sampleTypes,
-		CustomTemplates: customTemplates,
+		CustomTemplates: customTemplates, ExistingTextHashes: existingTextHashes,
 	})
 
 	success, skipped, failed := 0, 0, 0
@@ -975,8 +980,17 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 				for i, e := range validationResult.Errors {
 					msgs[i] = e.Path + ": " + e.Message
 				}
+				// 候选文本截断展示，避免失败摘要变成一堵文字墙。
+				text := candidate.UserText
+				if runes := []rune(text); len(runes) > 60 {
+					text = string(runes[:60]) + "…"
+				}
+				toolLabel := candidate.ToolName
+				if toolLabel == "" {
+					toolLabel = "负样本"
+				}
 				failureNotes = append(failureNotes,
-					fmt.Sprintf("候选 %q 校验失败：%s", candidate.UserText, strings.Join(msgs, "；")))
+					fmt.Sprintf("候选（%s）%q 校验失败：%s", toolLabel, text, strings.Join(msgs, "；")))
 			}
 			continue
 		}
@@ -1002,15 +1016,21 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 			"模板与参数组合容量不足：候选池共 %d 条唯一候选，目标 %d 条，实际生成 %d 条（跳过重复 %d 条，失败 %d 条）。可增加 Tool、语言、样本类型或自定义模板后重试",
 			result.Capacity, target, success, skipped, failed))
 	}
+	if result.SkippedConflicts > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf(
+			"冲突预检跳过 %d 条候选（同一文本对应不同目标调用，未入库；多为自定义模板过泛或 Tool 话术难以区分）",
+			result.SkippedConflicts))
+	}
 	summaryParts = append(summaryParts, result.TemplateErrors...)
 	summaryParts = append(summaryParts, failureNotes...)
-	sort.Strings(summaryParts)
 
 	finished := time.Now()
 	task.SuccessCount = success
 	task.FailedCount = failed
-	task.SkippedCount = skipped
-	task.ErrorSummary = strings.Join(summaryParts, "；")
+	// 跳过数含重复跳过与冲突预检跳过，明细见 error_summary。
+	task.SkippedCount = skipped + result.SkippedConflicts
+	// 每条说明一行，前端折叠展示，避免一堵文字墙。
+	task.ErrorSummary = strings.Join(summaryParts, "\n")
 	task.FinishedAt = &finished
 	switch {
 	case success >= target:
