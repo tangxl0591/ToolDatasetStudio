@@ -45,33 +45,45 @@
         v-if="!loading && filteredTools.length === 0"
         :description="tools.length === 0 ? '该项目暂无 Tool，点击「新建 Tool」或「导入 JSON」添加' : '没有符合筛选条件的 Tool'"
       />
-      <el-card v-for="group in groupedTools" :key="group.category" shadow="never" class="block">
-        <template #header>
-          <span class="group-title">{{ group.category }}</span>
-          <span class="group-count">{{ group.items.length }} 个</span>
-        </template>
-        <el-table :data="group.items">
-          <el-table-column prop="name" label="名称" min-width="200">
-            <template #default="{ row }">
-              <code class="tool-name">{{ row.name }}</code>
-            </template>
-          </el-table-column>
-          <el-table-column prop="description" label="描述" min-width="320" show-overflow-tooltip />
-          <el-table-column label="参数" min-width="200">
-            <template #default="{ row }">{{ paramSummary(row) }}</template>
-          </el-table-column>
-          <el-table-column prop="sample_count" label="样本数" width="90" />
-          <el-table-column label="更新时间" width="170">
-            <template #default="{ row }">{{ formatTime(row.updated_at) }}</template>
-          </el-table-column>
-          <el-table-column label="操作" width="130" fixed="right">
-            <template #default="{ row }">
-              <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
-              <el-button link type="danger" @click="confirmDelete(row)">删除</el-button>
-            </template>
-          </el-table-column>
-        </el-table>
-      </el-card>
+      <el-collapse v-if="groupedTools.length" v-model="expandedCategories" class="tools-collapse">
+        <el-collapse-item
+          v-for="group in groupedTools"
+          :key="group.category"
+          :name="group.category"
+          class="tool-group"
+        >
+          <template #title>
+            <span class="group-title">{{ group.category }}</span>
+            <span class="group-count">{{ group.items.length }} 个</span>
+          </template>
+          <!-- 仅展开的类别挂载表格，避免 84 个 Tool 时一次渲染全部行拖慢虚拟机浏览器。 -->
+          <el-table v-if="expandedCategories.includes(group.category)" :data="group.items">
+            <el-table-column prop="name" label="名称" min-width="200">
+              <template #default="{ row }">
+                <code class="tool-name">{{ row.name }}</code>
+              </template>
+            </el-table-column>
+            <el-table-column label="描述" min-width="320">
+              <template #default="{ row }">
+                <span class="description-text" :title="row.description">{{ row.description }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="参数" min-width="200">
+              <template #default="{ row }">{{ paramSummary(row) }}</template>
+            </el-table-column>
+            <el-table-column prop="sample_count" label="样本数" width="90" />
+            <el-table-column label="更新时间" width="170">
+              <template #default="{ row }">{{ formatTime(row.updated_at) }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="130" fixed="right">
+              <template #default="{ row }">
+                <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
+                <el-button link type="danger" @click="confirmDelete(row)">删除</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+        </el-collapse-item>
+      </el-collapse>
     </div>
 
     <ToolEditorDialog
@@ -146,6 +158,47 @@ const groupedTools = computed(() => {
     .map(([category, items]) => ({ category, items }))
 })
 
+// 类别默认展开策略：总数不多时全展开；数量大时只展开第一组，
+// 其余表格等用户展开时才挂载，避免大 DOM 让虚拟机浏览器无响应。
+const expandedCategories = ref<string[]>([])
+const expansionInitialized = ref(false)
+
+function isFiltering() {
+  return keyword.value.trim() !== '' || categoryFilter.value !== ''
+}
+
+function syncExpandedCategories(forceDefault = false) {
+  const categories = groupedTools.value.map((group) => group.category)
+  if (isFiltering()) {
+    // 搜索/筛选时自动展开所有有结果的组，用户不用逐组点开找结果。
+    expandedCategories.value = categories
+    return
+  }
+  if (forceDefault || !expansionInitialized.value) {
+    expandedCategories.value = filteredTools.value.length <= 30 ? categories : categories.slice(0, 1)
+    expansionInitialized.value = categories.length > 0
+    return
+  }
+  // 普通刷新（导入/编辑/删除后）保留用户当前展开状态，只剔除已不存在的类别。
+  expandedCategories.value = expandedCategories.value.filter((category) =>
+    categories.includes(category),
+  )
+}
+
+watch([keyword, categoryFilter], ([nextKeyword, nextCategory], [prevKeyword, prevCategory]) => {
+  const wasFiltering = prevKeyword.trim() !== '' || prevCategory !== ''
+  const nowFiltering = nextKeyword.trim() !== '' || nextCategory !== ''
+  // 清除筛选后回到默认展开策略，避免所有组保持展开继续拖慢页面。
+  syncExpandedCategories(wasFiltering && !nowFiltering)
+})
+
+watch(groupedTools, () => syncExpandedCategories())
+
+function resetExpansion() {
+  expandedCategories.value = []
+  expansionInitialized.value = false
+}
+
 function paramSummary(tool: Tool): string {
   const props = tool.parameters?.properties as Record<string, { type?: string }> | undefined
   if (!props || Object.keys(props).length === 0) return '（无参数）'
@@ -177,8 +230,11 @@ async function loadTools() {
 }
 
 function onProjectChange(id: number) {
+  resetExpansion()
+  selectedProjectId.value = id
   localStorage.setItem('tds:lastProjectId', String(id))
   router.replace(`/projects/${id}/tools`)
+  loadTools()
 }
 
 async function init() {
@@ -206,6 +262,7 @@ watch(
   (value) => {
     const id = Number(value)
     if (id && id !== selectedProjectId.value && projects.value.some((p) => p.id === id)) {
+      resetExpansion()
       selectedProjectId.value = id
       loadTools()
     }
@@ -311,6 +368,32 @@ onMounted(init)
 }
 .block {
   margin-bottom: 16px;
+}
+.tools-collapse {
+  border-top: 0;
+}
+.tool-group {
+  background: #fff;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  margin-bottom: 16px;
+  padding: 0 16px;
+}
+.tool-group :deep(.el-collapse-item__header) {
+  border-bottom: 0;
+  font-size: 15px;
+}
+.tool-group :deep(.el-collapse-item__wrap) {
+  border-bottom: 0;
+}
+.tool-group :deep(.el-collapse-item__content) {
+  padding-bottom: 16px;
+}
+.description-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .group-title {
   font-weight: 600;

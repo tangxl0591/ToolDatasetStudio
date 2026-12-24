@@ -332,14 +332,21 @@ func (s *Server) importTools(c *gin.Context) {
 		existing[n] = true
 	}
 
-	results := make([]importItemResult, 0, len(items))
-	successCount := 0
+	results := make([]importItemResult, len(items))
+	type importCandidate struct {
+		index int
+		tool  model.Tool
+	}
+	candidates := make([]importCandidate, 0, len(items))
+
+	// 先逐条完成解析、校验和重名判定。失败条目只记录明细，不进入写库集合，
+	// 因此不会影响同批次其他合法条目；重名仍不覆盖已有 Tool。
 	for i, raw := range items {
 		res := importItemResult{Index: i}
 		in, parseErr := parseImportItem(raw)
 		if parseErr != "" {
 			res.Error = parseErr
-			results = append(results, res)
+			results[i] = res
 			continue
 		}
 		res.Name = strings.TrimSpace(in.Name)
@@ -350,28 +357,62 @@ func (s *Server) importTools(c *gin.Context) {
 				msgs[j] = e.Path + ": " + e.Message
 			}
 			res.Error = strings.Join(msgs, "；")
-			results = append(results, res)
+			results[i] = res
 			continue
 		}
 		res.Name = name
 		if existing[name] {
 			res.Error = fmt.Sprintf("项目内已存在同名 Tool：%s（导入不覆盖已有定义）", name)
-			results = append(results, res)
-			continue
-		}
-		tool := model.Tool{
-			ProjectID: projectID, Name: name, Category: category,
-			Description: description, SchemaJSON: schemaJSON,
-		}
-		if err := s.db.Create(&tool).Error; err != nil {
-			res.Error = "保存失败: " + err.Error()
-			results = append(results, res)
+			results[i] = res
 			continue
 		}
 		existing[name] = true
-		res.Success = true
-		successCount++
-		results = append(results, res)
+		results[i] = res
+		candidates = append(candidates, importCandidate{
+			index: i,
+			tool: model.Tool{
+				ProjectID: projectID, Name: name, Category: category,
+				Description: description, SchemaJSON: schemaJSON,
+			},
+		})
+	}
+
+	// 合法条目在一个事务内批量写入。慢磁盘上只提交一次，避免逐条 Create
+	// 反复 fsync；单条意外写库失败时回滚到该条的保存点，其余条目继续。
+	if len(candidates) > 0 {
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			for _, candidate := range candidates {
+				savePoint := fmt.Sprintf("import_tool_%d", candidate.index)
+				if err := tx.SavePoint(savePoint).Error; err != nil {
+					results[candidate.index].Error = "保存失败: " + err.Error()
+					continue
+				}
+				tool := candidate.tool
+				if err := tx.Create(&tool).Error; err != nil {
+					_ = tx.RollbackTo(savePoint).Error
+					results[candidate.index].Error = "保存失败: " + err.Error()
+					continue
+				}
+				results[candidate.index].Success = true
+			}
+			return nil
+		})
+		if err != nil {
+			// 事务整体提交失败时，暂记成功的条目实际上没有落库，逐条改报失败。
+			for _, candidate := range candidates {
+				if results[candidate.index].Success {
+					results[candidate.index].Success = false
+					results[candidate.index].Error = "保存失败: " + err.Error()
+				}
+			}
+		}
+	}
+
+	successCount := 0
+	for _, res := range results {
+		if res.Success {
+			successCount++
+		}
 	}
 
 	ok(c, http.StatusOK, gin.H{
