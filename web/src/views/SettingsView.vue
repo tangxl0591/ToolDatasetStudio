@@ -13,16 +13,16 @@
           <el-input v-model="form.provider" placeholder="如 DeepSeek / cc-switch 本地代理（仅用于显示）" />
         </el-form-item>
         <el-form-item label="Base URL">
-          <el-input v-model="form.base_url" placeholder="https://api.deepseek.com/v1" />
+          <el-input v-model="form.base_url" placeholder="https://api.deepseek.com" />
           <div class="hint">
-            DeepSeek 官方示例：<code>https://api.deepseek.com/v1</code>；
+            DeepSeek 官方示例：<code>https://api.deepseek.com</code>；
             cc-switch 等本地代理示例：<code>http://127.0.0.1:15721/v1</code>（端口以 cc-switch 界面显示为准）。
             末尾斜杠可有可无，不要填到 <code>/chat/completions</code>。
           </div>
         </el-form-item>
         <el-form-item label="模型名">
-          <el-input v-model="form.model" placeholder="如 deepseek-chat，或 cc-switch 中配置的模型名" />
-          <div class="hint">须与服务实际提供的模型一致；用推理模型（如 deepseek-reasoner）可能只返回思考内容，建议用对话模型。</div>
+          <el-input v-model="form.model" placeholder="如 deepseek-flash，或 cc-switch 中配置的模型名" />
+          <div class="hint">须与服务实际提供的模型一致；旧模型名 deepseek-chat 已停用，请填账户或代理里实际显示的模型名。</div>
         </el-form-item>
         <el-form-item label="API Key">
           <el-input

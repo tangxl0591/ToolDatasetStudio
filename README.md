@@ -213,7 +213,7 @@ API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不�
 
 | 场景 | Base URL | 模型名 | API Key |
 |---|---|---|---|
-| DeepSeek 官方 | `https://api.deepseek.com/v1` | `deepseek-chat` | 填你的 DeepSeek Key |
+| DeepSeek 官方 | `https://api.deepseek.com` | 账户实际提供的模型名（如 `deepseek-flash`） | 填你的 DeepSeek Key |
 | cc-switch 本地代理 | `http://127.0.0.1:15721/v1`（端口以 cc-switch 显示为准） | cc-switch 中配置的模型名 | 代理未开鉴权时留空 |
 
 注意：
@@ -223,7 +223,7 @@ API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不�
 - 本平台只使用 Chat Completions 接口（`POST {Base URL}/chat/completions`）。
   若 cc-switch 当前只提供 Responses API，需要先在 cc-switch 里开启
   OpenAI 兼容（Chat Completions）端点，或改用 DeepSeek 官方接口。
-- 推理模型（如 deepseek-reasoner）可能只返回思考内容，建议用对话模型。
+- 旧模型名 `deepseek-chat`/`deepseek-reasoner` 已于 2026-07-24 停用，模型名以账户或代理实际显示为准。
 - 生成策略：系统先定目标 Tool 与参数值（参数均为虚构值），AI 只生成
   用户说法并按编号返回 JSON；结果经校验、去重、冲突预检后入待审核，
   来源标记为「AI 生成」。拒绝/澄清样本的目标分别是项目中的

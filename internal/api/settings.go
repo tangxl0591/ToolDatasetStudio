@@ -153,7 +153,7 @@ func (s *Server) testAISettings(c *gin.Context) {
 	if settings.BaseURL == "" || settings.Model == "" {
 		ok(c, http.StatusOK, map[string]any{
 			"success": false,
-			"message": "请先填写 Base URL 与模型名。DeepSeek 示例：Base URL 填 https://api.deepseek.com/v1、模型 deepseek-chat；cc-switch 本地代理示例：Base URL 填 http://127.0.0.1:15721/v1（端口以 cc-switch 显示为准）、模型填代理中配置的模型名，Key 可留空",
+			"message": "请先填写 Base URL 与模型名。DeepSeek 示例：Base URL 填 https://api.deepseek.com、模型填账户里实际提供的模型名（如 deepseek-flash，旧名 deepseek-chat 已停用）；cc-switch 本地代理示例：Base URL 填 http://127.0.0.1:15721/v1（端口以 cc-switch 显示为准）、模型填代理中配置的模型名，Key 可留空",
 		})
 		return
 	}

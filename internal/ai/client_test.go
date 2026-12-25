@@ -61,7 +61,7 @@ func TestChatSuccessAndAuthHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := NewClient(Settings{BaseURL: srv.URL + "/v1", Model: "deepseek-chat", APIKey: "sk-test1234"})
+	client := NewClient(Settings{BaseURL: srv.URL + "/v1", Model: "deepseek-flash", APIKey: "sk-test1234"})
 	reply, err := client.TestConnection(context.Background())
 	if err != nil || reply != "正常" {
 		t.Fatalf("TestConnection = %q, %v", reply, err)
@@ -101,7 +101,7 @@ func TestChatErrorClassification(t *testing.T) {
 		{429, `{"error":{"message":"rate limited"}}`, KindRateLimit, "429"},
 		{500, `oops`, KindServer, "500"},
 		{200, `{"unexpected":true}`, KindFormat, "choices"},
-		{200, `{"choices":[{"message":{"content":"","reasoning_content":"思考"}}]}`, KindFormat, "deepseek-chat"},
+		{200, `{"choices":[{"message":{"content":"","reasoning_content":"思考"}}]}`, KindFormat, "思考内容"},
 	}
 	for _, c := range cases {
 		srv := mk(c.status, c.body)

@@ -88,7 +88,7 @@ func NormalizeBaseURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("Base URL 格式不对：%q，应形如 https://api.deepseek.com/v1 或 http://127.0.0.1:15721/v1", raw)
+		return "", fmt.Errorf("Base URL 格式不对：%q，应形如 https://api.deepseek.com 或 http://127.0.0.1:15721/v1", raw)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("Base URL 必须以 http:// 或 https:// 开头：%q", raw)
@@ -177,7 +177,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, temperature float
 		return "", &Error{Kind: KindConfig, Message: err.Error()}
 	}
 	if c.settings.Model == "" {
-		return "", &Error{Kind: KindConfig, Message: "模型名不能为空，请在设置页填写（如 deepseek-chat，或 cc-switch 中配置的模型名）"}
+		return "", &Error{Kind: KindConfig, Message: "模型名不能为空，请在设置页填写（如 deepseek-flash，或 cc-switch 中配置的模型名）"}
 	}
 	body, _ := json.Marshal(chatRequest{
 		Model: c.settings.Model, Messages: messages,
@@ -215,7 +215,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, temperature float
 	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	if content == "" {
 		if strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent) != "" {
-			return "", &Error{Kind: KindFormat, Message: "模型只返回了思考内容（reasoning_content）没有正文，请换用对话模型（如 deepseek-chat 而非 deepseek-reasoner）"}
+			return "", &Error{Kind: KindFormat, Message: "模型只返回了思考内容（reasoning_content）没有正文，可能是思考占满了输出上限，请重试或换用非思考/对话模型"}
 		}
 		return "", &Error{Kind: KindFormat, Message: "AI 服务返回的正文为空，请重试或检查模型名是否正确"}
 	}
@@ -226,7 +226,7 @@ func (c *Client) Chat(ctx context.Context, messages []Message, temperature float
 func (c *Client) TestConnection(ctx context.Context) (string, error) {
 	return c.Chat(ctx, []Message{
 		{Role: "user", Content: "请只回复两个字：正常"},
-	}, 0, 16)
+	}, 0, 512)
 }
 
 func classifyTransportError(err error, endpoint string) error {
@@ -262,7 +262,7 @@ func classifyHTTPError(status int, parsed chatResponse, raw []byte, s Settings) 
 		return &Error{Kind: KindAuth, Message: fmt.Sprintf("AI 服务返回 %d 鉴权失败。%s。%s", status, hint, upstream)}
 	case status == http.StatusNotFound:
 		return &Error{Kind: KindNotFound, Message: fmt.Sprintf(
-			"AI 服务返回 404。常见原因：Base URL 少了 /v1（如应填 https://api.deepseek.com/v1）、路径不对，或模型名 %q 不存在/与代理配置不一致。%s",
+			"AI 服务返回 404。常见原因：Base URL 路径不对（DeepSeek 官方填 https://api.deepseek.com，cc-switch 本地代理一般带 /v1），或模型名 %q 不存在/与代理配置不一致。%s",
 			s.Model, upstream)}
 	case status == http.StatusTooManyRequests:
 		return &Error{Kind: KindRateLimit, Message: "AI 服务返回 429 请求过于频繁或额度不足，请降低并发、稍后重试，或检查账户余额。" + upstream}
