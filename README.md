@@ -204,7 +204,7 @@ journalctl -u tool-dataset-studio -f
 
 ## AI 生成配置
 
-在「设置」页配置 AI 服务（OpenAI Chat Completions 协议），保存后点
+在「设置」页配置 AI 服务（OpenAI 兼容协议），保存后点
 「测试连接」确认可用，再到「数据生成」页的 AI 生成区发起任务。
 API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不写入
 样本、导出包或日志；请勿把 Key 发到聊天或提交到 Git。
@@ -218,11 +218,11 @@ API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不�
 
 注意：
 
-- Base URL 末尾斜杠可有可无，不要填到 `/chat/completions`；
-  若测试连接报 404，多半是少了 `/v1` 或模型名与代理配置不一致。
-- 本平台只使用 Chat Completions 接口（`POST {Base URL}/chat/completions`）。
-  若 cc-switch 当前只提供 Responses API，需要先在 cc-switch 里开启
-  OpenAI 兼容（Chat Completions）端点，或改用 DeepSeek 官方接口。
+- Base URL 末尾斜杠可有可无，不要填到 `/chat/completions` 或 `/responses`
+  （误填会自动剥掉）；若测试连接报 404，多半是少了 `/v1` 或模型名与代理配置不一致。
+- 平台优先用 Chat Completions 接口（`POST {Base URL}/chat/completions`）；
+  若端点不存在，会自动改走 Responses API（`POST {Base URL}/responses`），
+  所以 cc-switch 只开 Codex 的 Responses 路由也能直接用，无需改配置。
 - 旧模型名 `deepseek-chat`/`deepseek-reasoner` 已于 2026-07-24 停用，模型名以账户或代理实际显示为准。
 - 生成策略：系统先定目标 Tool 与参数值（参数均为虚构值），AI 只生成
   用户说法并按编号返回 JSON；结果经校验、去重、冲突预检后入待审核，
@@ -254,7 +254,10 @@ API Key 只保存在本机 SQLite 数据库中，读取时只显示掩码，不�
 规则：仅导出审核通过、无冲突、校验通过的样本（导出时按当前 Tool Schema
 复检）；按规范化文本分组划分，同一说法不跨集合；固定种子保证同数据
 重复导出划分一致。每条样本的 `tools` 可选「目标 Tool + control 工具」
-（reject_request / request_clarification，如有）或「项目全部 Tool」。
+（reject_request / request_clarification，如有）、「目标 + 同类别易混淆 +
+control（约 10 个，顺序按种子打乱，`tool_scope=hard`，推荐）」或
+「项目全部 Tool」。只带目标 Tool 时模型几乎不用学分辨相似 Tool；
+全部带上则每条样本体积随 Tool 数线性膨胀，hard 是中间档。
 
 Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式标识
 （`tools-openai.json` / `tools-functiongemma.json`）。
@@ -334,8 +337,8 @@ make dev-web                                 # 前端开发服务器 :5173，/ap
 ## 已知限制
 
 - 数据集导出为提前版，第四期再补导出样例预览、Tool 范围细选与全量验收。
-- AI 生成仅支持 OpenAI Chat Completions 协议；只提供 Responses API 的
-  代理需先开启兼容端点。AI 说法质量取决于所用模型，生成后仍需人工审核。
+- AI 生成支持 Chat Completions 与 Responses 两种协议（自动探测）；
+  真实接口质量仍需在本地配置后验收。AI 说法质量取决于所用模型，生成后仍需人工审核。
 - 负样本（模板生成）导出统一转换为 `reject_request` 调用；AI 生成的
   拒绝/澄清样本直接以 `reject_request` / `request_clarification` 为目标。
 - 无登录鉴权；局域网访问（`host: "0.0.0.0"`）只应在可信网段开启，

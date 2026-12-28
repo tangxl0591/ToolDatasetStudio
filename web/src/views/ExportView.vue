@@ -41,11 +41,14 @@
           <el-form-item label="每条样本的 Tools">
             <el-radio-group v-model="toolScope">
               <el-radio value="relevant">目标 Tool + control 工具</el-radio>
+              <el-radio value="hard">目标 + 同类别易混淆 + control（约 10 个，推荐）</el-radio>
               <el-radio value="all">项目全部 Tool</el-radio>
             </el-radio-group>
             <div class="hint">
               relevant 只带目标 Tool 与 reject_request / request_clarification（如项目中有），
-              文件更小；all 每条都带全部 Tool 定义。负样本导出时转换为 reject_request 调用。
+              文件最小，但模型几乎不用学分辨相似 Tool；hard 每条约 10 个（目标 + 同类别
+              易混淆 + control，顺序按种子打乱）；all 每条都带全部 Tool 定义，文件最大。
+              负样本导出时转换为 reject_request 调用。
             </div>
           </el-form-item>
           <el-form-item>
@@ -148,7 +151,7 @@
           </el-table-column>
           <el-table-column label="Tools 范围" width="120">
             <template #default="{ row }">
-              {{ row.split_config.tool_scope === 'all' ? '全部' : '目标+control' }}
+              {{ row.split_config.tool_scope === 'all' ? '全部' : row.split_config.tool_scope === 'hard' ? '易混淆约10个' : '目标+control' }}
             </template>
           </el-table-column>
           <el-table-column label="操作" width="100" fixed="right">
@@ -197,7 +200,7 @@ const ratioTrain = ref(80)
 const ratioValidation = ref(10)
 const ratioTest = ref(10)
 const seed = ref(42)
-const toolScope = ref<'all' | 'relevant'>('relevant')
+const toolScope = ref<'all' | 'relevant' | 'hard'>('hard')
 
 const preview = ref<ExportPreview | null>(null)
 const previewLoading = ref(false)

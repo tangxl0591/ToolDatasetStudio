@@ -148,3 +148,75 @@ func TestChatConnectionRefused(t *testing.T) {
 		t.Fatalf("期望连接被拒绝提示，得到 %v", err)
 	}
 }
+
+// cc-switch 只开 Responses 时：Chat 端点 404 应自动改走 /responses，
+// 且同一客户端后续请求直接走 Responses，不再每批先撞一次 404。
+func TestChatFallsBackToResponses(t *testing.T) {
+	var paths []string
+	var respBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/v1/responses" {
+			_ = json.NewDecoder(r.Body).Decode(&respBody)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"output": []any{map[string]any{"type": "message", "content": []any{
+					map[string]any{"type": "output_text", "text": "正常"},
+				}}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"not found"}}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Settings{BaseURL: srv.URL + "/v1", Model: "loom-model"})
+	reply, err := client.TestConnection(context.Background())
+	if err != nil || reply != "正常" {
+		t.Fatalf("回退 Responses 后应成功，得到 %q, %v", reply, err)
+	}
+	if len(paths) != 2 || paths[0] != "/v1/chat/completions" || paths[1] != "/v1/responses" {
+		t.Fatalf("请求路径顺序不对：%v", paths)
+	}
+	if respBody["model"] != "loom-model" || respBody["store"] != false {
+		t.Errorf("Responses 请求体不对：%v", respBody)
+	}
+	if _, ok := respBody["input"]; !ok {
+		t.Errorf("Responses 请求应带 input：%v", respBody)
+	}
+	// 第二次直接走 Responses。
+	paths = nil
+	if _, err := client.TestConnection(context.Background()); err != nil {
+		t.Fatalf("第二次请求失败：%v", err)
+	}
+	if len(paths) != 1 || paths[0] != "/v1/responses" {
+		t.Fatalf("第二次应直走 Responses，实际 %v", paths)
+	}
+}
+
+func TestResponsesOutputTextAndBothFail(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/responses" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"output_text": "你好"})
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	client := NewClient(Settings{BaseURL: srv.URL + "/v1", Model: "m"})
+	reply, err := client.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, 0, 16)
+	srv.Close()
+	if err != nil || reply != "你好" {
+		t.Fatalf("output_text 解析 = %q, %v", reply, err)
+	}
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":{"message":"model not found"}}`))
+	}))
+	defer srv.Close()
+	client = NewClient(Settings{BaseURL: srv.URL + "/v1/responses", Model: "nope"})
+	_, err = client.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}}, 0, 16)
+	if err == nil || !strings.Contains(err.Error(), "两种协议都请求失败") {
+		t.Fatalf("两种协议都失败时应合并报错，得到 %v", err)
+	}
+}

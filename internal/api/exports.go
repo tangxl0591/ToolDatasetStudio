@@ -219,78 +219,113 @@ func (r splitRatios) normalized() (train, validation, test float64) {
 
 var splitNames = []string{"train", "validation", "test"}
 
-// splitCandidates 按规范化 user 文本分组后划分，避免同文本跨集合泄漏。
-// 固定种子 + 分组键排序后洗牌，保证相同数据与种子划分可复现。
-// 比例大于 0 的 split 在分组数足够时保证非空；样本太少时在 warnings 说明。
+// splitCandidates 按目标 Tool 分层划分：每个 Tool 的样本按比例分到各 split，
+// 避免纯随机划分时 test/validation 漏掉整批 Tool（84 个 Tool、每 Tool 约 40 条、
+// 90/5/5 时纯随机 test 平均漏约 11 个 Tool，评估覆盖失真）。
+// 分层内仍按规范化 user 文本分组，同一文本只进一个 split，避免跨集合泄漏。
+// 固定种子 + 排序后洗牌，相同数据与种子划分可复现。
+// 某 Tool 样本太少、无法覆盖比例大于 0 的 split 时，在 warnings 里点名。
 func splitCandidates(candidates []exportCandidate, ratios splitRatios, seed int64) (map[string][]exportCandidate, []string) {
-	groups := map[string][]exportCandidate{}
+	// 先按规范化文本分组（防泄漏），组的目标 Tool 取组内第一条。
+	type group struct {
+		tool  string
+		cands []exportCandidate
+	}
+	groups := map[string]*group{}
 	keys := []string{}
 	for _, cand := range candidates {
 		key := cand.sample.NormalizedText
 		if key == "" {
 			key = validation.NormalizeText(cand.sample.UserText)
 		}
-		if _, seen := groups[key]; !seen {
+		g, seen := groups[key]
+		if !seen {
+			g = &group{tool: cand.targetTool.Name}
+			groups[key] = g
 			keys = append(keys, key)
 		}
-		groups[key] = append(groups[key], cand)
+		g.cands = append(g.cands, cand)
 	}
-	sort.Strings(keys)
-	rng := rand.New(rand.NewSource(seed))
-	rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+	// 按 Tool 分层：tool -> 该 Tool 的文本组键。
+	strata := map[string][]string{}
+	toolNames := []string{}
+	for _, key := range keys {
+		tool := groups[key].tool
+		if _, seen := strata[tool]; !seen {
+			toolNames = append(toolNames, tool)
+		}
+		strata[tool] = append(strata[tool], key)
+	}
+	sort.Strings(toolNames)
 
 	trainR, valR, testR := ratios.normalized()
 	ratioOf := map[string]float64{"train": trainR, "validation": valR, "test": testR}
-	total := float64(len(candidates))
-	target := map[string]float64{}
-	current := map[string]int{}
 	result := map[string][]exportCandidate{"train": {}, "validation": {}, "test": {}}
-	for _, name := range splitNames {
-		target[name] = ratioOf[name] * total
-	}
-
-	assign := func(split, key string) {
-		result[split] = append(result[split], groups[key]...)
-		current[split] += len(groups[key])
-	}
-
-	// 先给比例大于 0 的 split 各留一组（小集合优先），避免小样本时某个 split 为空。
-	queue := append([]string(nil), keys...)
-	for _, split := range []string{"validation", "test", "train"} {
-		if ratioOf[split] <= 0 || len(queue) == 0 {
-			continue
-		}
-		// 分组数少于待保证的 split 数时不强行预留，交给贪心与 warnings 说明。
-		remaining := 0
-		for _, name := range splitNames {
-			if ratioOf[name] > 0 && current[name] == 0 {
-				remaining++
-			}
-		}
-		if len(queue) < remaining {
-			break
-		}
-		assign(split, queue[0])
-		queue = queue[1:]
-	}
-	// 其余分组贪心分配给缺口最大的 split。
-	for _, key := range queue {
-		best := "train"
-		bestDeficit := math.Inf(-1)
-		for _, split := range splitNames {
-			if ratioOf[split] <= 0 {
-				continue
-			}
-			deficit := target[split] - float64(current[split])
-			if deficit > bestDeficit {
-				bestDeficit = deficit
-				best = split
-			}
-		}
-		assign(best, key)
-	}
-
+	rng := rand.New(rand.NewSource(seed))
 	warnings := []string{}
+
+	for _, tool := range toolNames {
+		stratumKeys := strata[tool]
+		sort.Strings(stratumKeys)
+		rng.Shuffle(len(stratumKeys), func(i, j int) { stratumKeys[i], stratumKeys[j] = stratumKeys[j], stratumKeys[i] })
+		stratumTotal := 0
+		for _, key := range stratumKeys {
+			stratumTotal += len(groups[key].cands)
+		}
+		target := map[string]float64{}
+		current := map[string]int{}
+		for _, name := range splitNames {
+			target[name] = ratioOf[name] * float64(stratumTotal)
+		}
+		// 组数足够时，先给比例大于 0 的小 split 各留一组，保证该 Tool 在
+		// validation/test 里至少出现一次（前提是留完 train 仍有样本）。
+		queue := append([]string(nil), stratumKeys...)
+		active := []string{}
+		for _, name := range splitNames {
+			if ratioOf[name] > 0 {
+				active = append(active, name)
+			}
+		}
+		if len(queue) >= len(active) {
+			for _, split := range []string{"validation", "test", "train"} {
+				if ratioOf[split] <= 0 || len(queue) == 0 {
+					continue
+				}
+				// 只在该 split 的目标量达到至少半条时预留，避免极小比例硬塞。
+				if target[split] < 0.5 && split != "train" {
+					continue
+				}
+				key := queue[0]
+				queue = queue[1:]
+				result[split] = append(result[split], groups[key].cands...)
+				current[split] += len(groups[key].cands)
+			}
+		}
+		// 其余组贪心分配给本层内缺口最大的 split。
+		for _, key := range queue {
+			best := "train"
+			bestDeficit := math.Inf(-1)
+			for _, split := range splitNames {
+				if ratioOf[split] <= 0 {
+					continue
+				}
+				deficit := target[split] - float64(current[split])
+				if deficit > bestDeficit {
+					bestDeficit = deficit
+					best = split
+				}
+			}
+			result[best] = append(result[best], groups[key].cands...)
+			current[best] += len(groups[key].cands)
+		}
+		for _, split := range splitNames {
+			if ratioOf[split] > 0 && current[split] == 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"Tool %s 共 %d 条，未能分到 %s（样本太少）", tool, stratumTotal, split))
+			}
+		}
+	}
+
 	for _, split := range splitNames {
 		sort.Slice(result[split], func(i, j int) bool {
 			return result[split][i].sample.ID < result[split][j].sample.ID
@@ -306,16 +341,18 @@ func splitCandidates(candidates []exportCandidate, ratios splitRatios, seed int6
 // ---- 样本行构造 ----
 
 // sampleTools 返回一条样本 tools 数组应包含的 Tool 定义。
-// scope=all 为项目全部 Tool；relevant 为目标 Tool + 项目内 control 工具。
-func sampleTools(cand exportCandidate, scope string, allDefs []openAITool,
-	defByID map[uint]openAITool, controlDefs []openAITool) []openAITool {
+// scope=all 为项目全部 Tool；relevant 为目标 Tool + 项目内 control 工具；
+// hard 为目标 Tool + 同类别易混淆 Tool + control 工具（约 10 个、顺序按种子打乱），
+// 让模型学在相似 Tool 间分辨，又不必每条都带全部定义。
+func sampleTools(cand exportCandidate, scope string, seed int64, tools []model.Tool,
+	allDefs []openAITool, defByID map[uint]openAITool, controlDefs []openAITool) []openAITool {
 	if scope == "all" {
 		return allDefs
 	}
 	seen := map[string]bool{}
 	defs := []openAITool{}
 	add := func(def openAITool) {
-		if !seen[def.Function.Name] {
+		if def.Function.Name != "" && !seen[def.Function.Name] {
 			seen[def.Function.Name] = true
 			defs = append(defs, def)
 		}
@@ -324,7 +361,35 @@ func sampleTools(cand exportCandidate, scope string, allDefs []openAITool,
 	for _, def := range controlDefs {
 		add(def)
 	}
-	sort.Slice(defs, func(i, j int) bool { return defs[i].Function.Name < defs[j].Function.Name })
+	if scope != "hard" {
+		sort.Slice(defs, func(i, j int) bool { return defs[i].Function.Name < defs[j].Function.Name })
+		return defs
+	}
+	// 同类别优先（最易混淆），不够时用其他 Tool 补到约 10 个；
+	// control 目标没有同类别动作 Tool，直接从动作 Tool 里抽。
+	rng := rand.New(rand.NewSource(seed*1000003 + int64(cand.sample.ID)))
+	var same, other []model.Tool
+	for _, tool := range tools {
+		if tool.ID == cand.targetTool.ID || tool.Name == controlRejectTool || tool.Name == controlClarificationTool {
+			continue
+		}
+		if cand.targetTool.Category != "" && tool.Category == cand.targetTool.Category {
+			same = append(same, tool)
+		} else {
+			other = append(other, tool)
+		}
+	}
+	rng.Shuffle(len(same), func(i, j int) { same[i], same[j] = same[j], same[i] })
+	rng.Shuffle(len(other), func(i, j int) { other[i], other[j] = other[j], other[i] })
+	for _, pool := range [][]model.Tool{same, other} {
+		for _, tool := range pool {
+			if len(defs) >= 10 {
+				break
+			}
+			add(defByID[tool.ID])
+		}
+	}
+	rng.Shuffle(len(defs), func(i, j int) { defs[i], defs[j] = defs[j], defs[i] })
 	return defs
 }
 
@@ -426,9 +491,9 @@ func (s *Server) createExport(c *gin.Context) {
 	if toolScope == "" {
 		toolScope = "relevant"
 	}
-	if toolScope != "all" && toolScope != "relevant" {
+	if toolScope != "all" && toolScope != "relevant" && toolScope != "hard" {
 		fail(c, http.StatusBadRequest, CodeBadRequest,
-			fmt.Sprintf("tool_scope 不合法：%q（支持 all / relevant）", in.ToolScope), nil)
+			fmt.Sprintf("tool_scope 不合法：%q（支持 all / relevant / hard）", in.ToolScope), nil)
 		return
 	}
 
@@ -562,7 +627,7 @@ func buildExportZip(p exportZipParams) ([]byte, map[string]any, error) {
 	for _, split := range splitNames {
 		var buf bytes.Buffer
 		for i, cand := range p.splits[split] {
-			tools := sampleTools(cand, p.toolScope, p.allDefs, p.defByID, p.controlDefs)
+			tools := sampleTools(cand, p.toolScope, p.seed, p.data.tools, p.allDefs, p.defByID, p.controlDefs)
 			line, err := buildSampleLine(cand, split, i+1, tools)
 			if err != nil {
 				return nil, nil, err

@@ -259,7 +259,7 @@ export interface ExportInput {
   format: ExportFormat
   ratios: { train: number; validation: number; test: number }
   seed: number
-  tool_scope: 'all' | 'relevant'
+  tool_scope: 'all' | 'relevant' | 'hard'
 }
 
 export interface ExportManifest {
@@ -282,7 +282,7 @@ export interface ExportRecord {
     format: ExportFormat
     ratios: { train: number; validation: number; test: number }
     seed: number
-    tool_scope: 'all' | 'relevant'
+    tool_scope: 'all' | 'relevant' | 'hard'
   }
   manifest: ExportManifest
   output_path: string

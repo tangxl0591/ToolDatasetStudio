@@ -1,4 +1,5 @@
-// Package ai 提供 OpenAI 兼容接口（Chat Completions 协议）客户端。
+// Package ai 提供 OpenAI 兼容接口客户端：优先 Chat Completions，
+// 服务只提供 Responses API（如 cc-switch 的 Codex 路由）时自动回退。
 // 兼容 DeepSeek 官方接口与 cc-switch 等本地代理：Base URL 与模型名
 // 完全可配置，API Key 可为空（本地代理常不需要），填了则以 Bearer 发送。
 // API Key 只在本包内用于请求头，不写入日志。
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -75,7 +77,7 @@ func MaskAPIKey(key string) string {
 }
 
 // NormalizeBaseURL 容错处理用户填写的 Base URL：
-// 去掉首尾空白与末尾斜杠；误填了完整的 /chat/completions 路径时剥掉；
+// 去掉首尾空白与末尾斜杠；误填了完整的 /chat/completions 或 /responses 路径时剥掉；
 // 校验 scheme 必须是 http/https 且带主机名。
 func NormalizeBaseURL(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
@@ -83,8 +85,11 @@ func NormalizeBaseURL(raw string) (string, error) {
 	if s == "" {
 		return "", errors.New("Base URL 不能为空")
 	}
-	if strings.HasSuffix(s, "/chat/completions") {
-		s = strings.TrimRight(strings.TrimSuffix(s, "/chat/completions"), "/")
+	for _, suffix := range []string{"/chat/completions", "/responses"} {
+		if strings.HasSuffix(s, suffix) {
+			s = strings.TrimRight(strings.TrimSuffix(s, suffix), "/")
+			break
+		}
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
@@ -138,6 +143,9 @@ type Message struct {
 type Client struct {
 	settings Settings
 	http     *http.Client
+	// useResponses 记录本客户端已确认服务只支持 Responses API，
+	// 后续请求直接走 /responses，避免每批都先撞一次 404。
+	useResponses atomic.Bool
 }
 
 // NewClient 按设置创建客户端。
@@ -170,56 +178,153 @@ type chatResponse struct {
 	} `json:"error"`
 }
 
-// Chat 发起一次 Chat Completions 请求，返回助手文本。
+type responsesRequest struct {
+	Model           string    `json:"model"`
+	Input           []Message `json:"input"`
+	Temperature     float64   `json:"temperature"`
+	MaxOutputTokens int       `json:"max_output_tokens,omitempty"`
+	Store           bool      `json:"store"`
+}
+
+type responsesResponse struct {
+	OutputText string `json:"output_text"`
+	Output     []struct {
+		Type    string `json:"type"`
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"output"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// Chat 返回助手文本。优先 Chat Completions；若端点不存在（404/405/501）
+// 或返回的不是 Chat 格式，自动改走 Responses API（POST {Base URL}/responses），
+// 这样只开了 Responses 的 cc-switch Codex 路由也能直接用，无需改配置。
 func (c *Client) Chat(ctx context.Context, messages []Message, temperature float64, maxTokens int) (string, error) {
-	endpoint, err := c.settings.Endpoint()
+	base, err := NormalizeBaseURL(c.settings.BaseURL)
 	if err != nil {
 		return "", &Error{Kind: KindConfig, Message: err.Error()}
 	}
 	if c.settings.Model == "" {
 		return "", &Error{Kind: KindConfig, Message: "模型名不能为空，请在设置页填写（如 deepseek-flash，或 cc-switch 中配置的模型名）"}
 	}
-	body, _ := json.Marshal(chatRequest{
-		Model: c.settings.Model, Messages: messages,
-		Temperature: temperature, MaxTokens: maxTokens,
-	})
+	if c.useResponses.Load() {
+		return c.responses(ctx, base, messages, temperature, maxTokens)
+	}
+	content, err, fallback := c.chatCompletions(ctx, base, messages, temperature, maxTokens)
+	if err == nil || !fallback {
+		return content, err
+	}
+	respContent, respErr := c.responses(ctx, base, messages, temperature, maxTokens)
+	if respErr == nil {
+		c.useResponses.Store(true)
+		return respContent, nil
+	}
+	// 两种协议都失败：把两个原因都报出来，便于判断是路径、模型还是代理问题。
+	return "", &Error{Kind: kindOf(respErr), Message: fmt.Sprintf(
+		"Chat Completions 与 Responses 两种协议都请求失败。Chat：%s；Responses：%s", err.Error(), respErr.Error())}
+}
+
+func kindOf(err error) ErrorKind {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Kind
+	}
+	return KindFormat
+}
+
+func (c *Client) post(ctx context.Context, endpoint string, payload any) (int, []byte, error) {
+	body, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", &Error{Kind: KindConfig, Message: "构造请求失败：" + err.Error()}
+		return 0, nil, &Error{Kind: KindConfig, Message: "构造请求失败：" + err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.settings.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.settings.APIKey)
 	}
-
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", classifyTransportError(err, endpoint)
+		return 0, nil, classifyTransportError(err, endpoint)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", &Error{Kind: KindNetwork, Message: "读取 AI 服务返回失败：" + err.Error()}
+		return 0, nil, &Error{Kind: KindNetwork, Message: "读取 AI 服务返回失败：" + err.Error()}
 	}
+	return resp.StatusCode, data, nil
+}
 
+// chatCompletions 发起一次 Chat Completions 请求；fallback 表示值得改走 Responses。
+func (c *Client) chatCompletions(ctx context.Context, base string, messages []Message, temperature float64, maxTokens int) (string, error, bool) {
+	status, data, err := c.post(ctx, base+"/chat/completions", chatRequest{
+		Model: c.settings.Model, Messages: messages,
+		Temperature: temperature, MaxTokens: maxTokens,
+	})
+	if err != nil {
+		return "", err, false
+	}
 	var parsed chatResponse
 	_ = json.Unmarshal(data, &parsed)
-	if resp.StatusCode != http.StatusOK {
-		return "", classifyHTTPError(resp.StatusCode, parsed, data, c.settings)
+	if status != http.StatusOK {
+		fallback := status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
+		return "", classifyHTTPError(status, parsed, data, c.settings), fallback
 	}
 	if len(parsed.Choices) == 0 {
 		return "", &Error{Kind: KindFormat, Message: fmt.Sprintf(
-			"AI 服务返回了 HTTP 200，但内容不是 Chat Completions 格式（缺少 choices）。若用的是 cc-switch，请确认它提供的是 OpenAI Chat Completions 接口而非仅 Responses API。返回片段：%s",
-			snippet(data))}
+			"AI 服务返回了 HTTP 200，但内容不是 Chat Completions 格式（缺少 choices）。返回片段：%s", snippet(data))}, true
 	}
 	content := strings.TrimSpace(parsed.Choices[0].Message.Content)
 	if content == "" {
 		if strings.TrimSpace(parsed.Choices[0].Message.ReasoningContent) != "" {
-			return "", &Error{Kind: KindFormat, Message: "模型只返回了思考内容（reasoning_content）没有正文，可能是思考占满了输出上限，请重试或换用非思考/对话模型"}
+			return "", &Error{Kind: KindFormat, Message: "模型只返回了思考内容（reasoning_content）没有正文，可能是思考占满了输出上限，请重试或换用非思考/对话模型"}, false
 		}
-		return "", &Error{Kind: KindFormat, Message: "AI 服务返回的正文为空，请重试或检查模型名是否正确"}
+		return "", &Error{Kind: KindFormat, Message: "AI 服务返回的正文为空，请重试或检查模型名是否正确"}, false
 	}
-	return content, nil
+	return content, nil, false
+}
+
+// responses 发起一次 Responses API 请求，兼容 output_text 与 output[].content[].text 两种返回。
+func (c *Client) responses(ctx context.Context, base string, messages []Message, temperature float64, maxTokens int) (string, error) {
+	status, data, err := c.post(ctx, base+"/responses", responsesRequest{
+		Model: c.settings.Model, Input: messages,
+		Temperature: temperature, MaxOutputTokens: maxTokens, Store: false,
+	})
+	if err != nil {
+		return "", err
+	}
+	var parsed responsesResponse
+	_ = json.Unmarshal(data, &parsed)
+	if status != http.StatusOK {
+		asChat := chatResponse{}
+		if parsed.Error != nil {
+			asChat.Error = &struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
+			}{Message: parsed.Error.Message}
+		}
+		return "", classifyHTTPError(status, asChat, data, c.settings)
+	}
+	if text := strings.TrimSpace(parsed.OutputText); text != "" {
+		return text, nil
+	}
+	var parts []string
+	for _, item := range parsed.Output {
+		for _, part := range item.Content {
+			if part.Type == "output_text" && strings.TrimSpace(part.Text) != "" {
+				parts = append(parts, part.Text)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return "", &Error{Kind: KindFormat, Message: fmt.Sprintf(
+			"AI 服务返回了 HTTP 200，但 Responses 格式里没有正文（output_text 为空），可能是思考占满了输出上限，请重试。返回片段：%s", snippet(data))}
+	}
+	return strings.TrimSpace(strings.Join(parts, "")), nil
 }
 
 // TestConnection 发一个最小请求验证配置，成功返回模型回复摘要。
