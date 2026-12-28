@@ -1,5 +1,6 @@
 # 构建产物
 /tool-dataset-studio
+/tool-dataset-studio.exe
 
 # 本地数据与配置（不要提交）
 /data/*
