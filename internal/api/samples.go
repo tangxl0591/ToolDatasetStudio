@@ -902,9 +902,11 @@ type generationInput struct {
 	SampleType      string         `json:"sample_type"`
 	SampleTypes     []string       `json:"sample_types"`
 	TargetCount     int            `json:"target_count"`
-	Count           int            `json:"count"`
-	CustomTemplates []string       `json:"custom_templates"`
-	CustomTemplate  string         `json:"custom_template"` // 多行文本形式
+	// TargetPerTool > 0 时按每 Tool 条数换算总目标，优先于 TargetCount/Count。
+	TargetPerTool   int      `json:"target_per_tool"`
+	Count           int      `json:"count"`
+	CustomTemplates []string `json:"custom_templates"`
+	CustomTemplate  string   `json:"custom_template"` // 多行文本形式
 }
 
 var templateSampleTypes = map[string]bool{
@@ -955,14 +957,6 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 			needsTools = true
 		}
 	}
-	target := in.TargetCount
-	if target == 0 {
-		target = in.Count
-	}
-	if target <= 0 || target > 5000 {
-		fail(c, http.StatusBadRequest, CodeBadRequest, "target_count 必须在 1 到 5000 之间", nil)
-		return
-	}
 	customTemplates := append([]string(nil), in.CustomTemplates...)
 	if strings.TrimSpace(in.CustomTemplate) != "" {
 		for _, line := range strings.Split(in.CustomTemplate, "\n") {
@@ -992,12 +986,22 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 		fail(c, http.StatusBadRequest, CodeBadRequest, "请至少选择一个 Tool（仅生成负样本时可不选）", nil)
 		return
 	}
+	targetCount := in.TargetCount
+	if targetCount == 0 {
+		targetCount = in.Count
+	}
+	target, errMsg := resolveGenerationTarget(targetCount, in.TargetPerTool, len(tools))
+	if errMsg != "" {
+		fail(c, http.StatusBadRequest, CodeBadRequest, errMsg, nil)
+		return
+	}
 
 	config := map[string]any{
 		"source": "template", "tool_ids": in.ToolIDs,
 		"languages": languages, "language_weights": languageWeights,
 		"sample_types": sampleTypes,
-		"target_count": target, "custom_templates": customTemplates,
+		"target_count": target, "target_per_tool": in.TargetPerTool,
+		"custom_templates": customTemplates,
 	}
 	configJSON, _ := validation.MarshalJSONValue(config)
 	now := time.Now()

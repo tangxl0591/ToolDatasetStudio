@@ -168,6 +168,7 @@ export interface GenerationTask {
     language_weights?: Record<string, number>
     sample_types?: string[]
     target_count?: number
+    target_per_tool?: number
     custom_templates?: string[]
     capacity?: number
     template_errors?: string[] | null
@@ -189,6 +190,8 @@ export interface GenerationInput {
   language_weights: Record<string, number>
   sample_types: string[]
   target_count: number
+  /** >0 时按每 Tool 条数换算总目标，优先于 target_count。 */
+  target_per_tool: number
   custom_templates: string[]
 }
 
@@ -198,6 +201,8 @@ export interface AIGenerationInput {
   language_weights: Record<string, number>
   sample_types: string[]
   target_count: number
+  /** >0 时按每 Tool 条数换算总目标，优先于 target_count。 */
+  target_per_tool: number
 }
 
 export interface AISettings {

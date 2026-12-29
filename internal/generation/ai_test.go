@@ -155,3 +155,75 @@ func TestPlanAIItemsSmallTargetCoversTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanAIItemsPerToolBalance(t *testing.T) {
+	// 10 个普通 Tool + 2 个 control。
+	var tools []model.Tool
+	for i := 1; i <= 10; i++ {
+		tools = append(tools, model.Tool{
+			ID: uint(i), Name: "tool_" + string(rune('a'+i-1)),
+			Category: "Cat", Description: "示例功能",
+			SchemaJSON: `{"type":"object","properties":{"enabled":{"type":"boolean"}},"required":["enabled"]}`,
+		})
+	}
+	tools = append(tools, aiTestTools()[2], aiTestTools()[3])
+	tools[10].ID, tools[11].ID = 101, 102
+
+	mainCounts := func(items []AIItem) (main, intent map[uint]int) {
+		main, intent = map[uint]int{}, map[uint]int{}
+		for _, item := range items {
+			switch item.SampleType {
+			case AITypeRejection:
+			case AITypeClarification:
+				intent[item.IntentTool.ID]++
+			default:
+				main[item.Tool.ID]++
+			}
+		}
+		return main, intent
+	}
+	assertDeviation := func(label string, counts map[uint]int) {
+		t.Helper()
+		min, max := 1<<30, 0
+		for i := 1; i <= 10; i++ {
+			if counts[uint(i)] < min {
+				min = counts[uint(i)]
+			}
+			if counts[uint(i)] > max {
+				max = counts[uint(i)]
+			}
+		}
+		if max-min > 1 {
+			t.Errorf("%s 每 Tool 条数偏差 %d（%d~%d），应 ≤1：%v", label, max-min, min, max, counts)
+		}
+	}
+
+	// 单语言单类型、每 Tool 10 条 → 每 Tool 恰 10 条。
+	items, _ := PlanAIItems(tools, tools, []string{"zh"}, []string{"standard"}, 100)
+	main, _ := mainCounts(items)
+	for i := 1; i <= 10; i++ {
+		if main[uint(i)] != 10 {
+			t.Errorf("单语言单类型 Tool %d 应恰 10 条，得到 %d", i, main[uint(i)])
+		}
+	}
+
+	// 多语言 4:4:2 × 七种类型、总 1000 条：语言分布准确，
+	// 主调用与澄清意图的每 Tool 条数偏差均 ≤1。
+	items, _ = PlanAIItemsWithWeights(tools, tools,
+		[]string{"zh", "en", "mixed"}, map[string]int{"zh": 4, "en": 4, "mixed": 2},
+		[]string{"standard", "colloquial", "concise", "boundary", "confusing", "clarification", "rejection"},
+		1000)
+	if len(items) != 1000 {
+		t.Fatalf("规划 %d 条，期望 1000", len(items))
+	}
+	langCounts := map[string]int{}
+	for _, item := range items {
+		langCounts[item.Language]++
+	}
+	if langCounts["zh"] != 400 || langCounts["en"] != 400 || langCounts["mixed"] != 200 {
+		t.Errorf("语言分布应为 400/400/200，得到 %v", langCounts)
+	}
+	main, intent := mainCounts(items)
+	assertDeviation("主调用", main)
+	assertDeviation("澄清意图", intent)
+}

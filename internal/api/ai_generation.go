@@ -31,6 +31,8 @@ type aiGenerationInput struct {
 	LanguageWeights map[string]int `json:"language_weights"`
 	SampleTypes     []string       `json:"sample_types"`
 	TargetCount     int            `json:"target_count"`
+	// TargetPerTool > 0 时按每 Tool 条数换算总目标，优先于 TargetCount。
+	TargetPerTool int `json:"target_per_tool"`
 }
 
 func (s *Server) createAIGenerationTask(c *gin.Context) {
@@ -77,6 +79,7 @@ func (s *Server) retryGenerationTask(c *gin.Context) {
 		LanguageWeights map[string]int `json:"language_weights"`
 		SampleTypes     []string       `json:"sample_types"`
 		TargetCount     int            `json:"target_count"`
+		TargetPerTool   int            `json:"target_per_tool"`
 	}
 	if err := json.Unmarshal([]byte(task.ConfigJSON), &config); err != nil || config.Source != "ai" {
 		fail(c, http.StatusBadRequest, CodeBadRequest, "只有 AI 生成任务支持重试，模板任务请在数据生成页重新发起", nil)
@@ -86,6 +89,7 @@ func (s *Server) retryGenerationTask(c *gin.Context) {
 		ToolIDs: config.ToolIDs, Languages: config.Languages,
 		LanguageWeights: config.LanguageWeights,
 		SampleTypes:     config.SampleTypes, TargetCount: config.TargetCount,
+		TargetPerTool: config.TargetPerTool,
 	})
 	if errMsg != "" {
 		fail(c, http.StatusBadRequest, CodeBadRequest, errMsg, nil)
@@ -113,10 +117,6 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 			return nil, "AI 生成不支持样本类型 " + t + "（支持 standard/colloquial/concise/boundary/confusing/clarification/rejection）"
 		}
 	}
-	if in.TargetCount <= 0 || in.TargetCount > 5000 {
-		return nil, "target_count 必须在 1 到 5000 之间"
-	}
-
 	settings, err := s.loadAISettings()
 	if err != nil {
 		return nil, "读取 AI 设置失败，请稍后重试"
@@ -136,11 +136,16 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 		byName[allTools[i].Name] = &allTools[i]
 	}
 	var selected []model.Tool
+	seenToolID := map[uint]bool{}
 	for _, id := range in.ToolIDs {
 		tool, ok := byID[id]
 		if !ok {
 			return nil, "所选 Tool 中有不存在或不属于该项目的条目"
 		}
+		if seenToolID[id] {
+			continue
+		}
+		seenToolID[id] = true
 		selected = append(selected, *tool)
 	}
 	needsNormal := false
@@ -168,24 +173,29 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 	if needsNormal && normalCount == 0 {
 		return nil, "请至少选择一个普通 Tool（仅生成不支持请求/拒绝样本时可不选）"
 	}
+	target, errMsg := resolveGenerationTarget(in.TargetCount, in.TargetPerTool, len(selected))
+	if errMsg != "" {
+		return nil, errMsg
+	}
 
 	config := map[string]any{
 		"source": "ai", "tool_ids": in.ToolIDs, "languages": languages,
 		"language_weights": languageWeights,
-		"sample_types":     sampleTypes, "target_count": in.TargetCount,
-		"provider": settings.Provider, "model": settings.Model,
+		"sample_types":     sampleTypes, "target_count": target,
+		"target_per_tool": in.TargetPerTool,
+		"provider":        settings.Provider, "model": settings.Model,
 	}
 	configJSON, _ := validation.MarshalJSONValue(config)
 	now := time.Now()
 	task := model.GenerationTask{
 		ProjectID: projectID, Status: "running", ConfigJSON: configJSON,
-		RequestedCount: in.TargetCount, StartedAt: &now,
+		RequestedCount: target, StartedAt: &now,
 	}
 	if err := s.db.Create(&task).Error; err != nil {
 		return nil, "创建生成任务失败，请稍后重试"
 	}
 
-	go s.runAIGeneration(task.ID, projectID, selected, allTools, languages, languageWeights, sampleTypes, in.TargetCount, settings)
+	go s.runAIGeneration(task.ID, projectID, selected, allTools, languages, languageWeights, sampleTypes, target, settings)
 	return &task, ""
 }
 

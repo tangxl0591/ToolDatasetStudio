@@ -86,8 +86,23 @@
             </div>
           </el-form-item>
           <el-form-item label="目标数量">
-            <el-input-number v-model="targetCount" :min="1" :max="5000" />
-            <span class="hint">模板与参数组合不足时如实报告实际生成数，不重复凑数。</span>
+            <el-radio-group v-model="targetMode" size="small">
+              <el-radio-button value="perTool">按每个 Tool</el-radio-button>
+              <el-radio-button value="total">按总数</el-radio-button>
+            </el-radio-group>
+            <el-input-number
+              v-if="targetMode === 'perTool'"
+              v-model="targetPerTool"
+              :min="1"
+              :max="5000"
+              class="target-input"
+            />
+            <el-input-number v-else v-model="targetCount" :min="1" :max="5000" class="target-input" />
+            <span v-if="targetMode === 'perTool'" class="hint">
+              条 × 已选 {{ selectedToolIds.length }} 个 Tool = 共 {{ templateTotalTarget }} 条
+              <span v-if="templateTotalTarget > 5000" class="hint-error">（超过单次上限 5000）</span>
+            </span>
+            <span v-else class="hint">模板与参数组合不足时如实报告实际生成数，不重复凑数。</span>
           </el-form-item>
           <el-form-item label="自定义模板">
             <el-input
@@ -99,7 +114,7 @@
             <div class="hint-block">可用占位符：参数名、{tool_name}、{tool_description}、{category}。布尔参数会渲染为开启/关闭或 on/off。</div>
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning" @click="generate">
+            <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning || templateTotalTarget > 5000" @click="generate">
               开始模板生成
             </el-button>
             <el-button :disabled="!projectId" @click="goSamples">查看样本</el-button>
@@ -143,14 +158,29 @@
             </div>
           </el-form-item>
           <el-form-item label="目标数量">
-            <el-input-number v-model="aiTargetCount" :min="1" :max="5000" />
-            <span class="hint">按批调用 AI 接口，会消耗额度；失败/重复会如实报告，已成功样本保留。</span>
+            <el-radio-group v-model="aiTargetMode" size="small">
+              <el-radio-button value="perTool">按每个 Tool</el-radio-button>
+              <el-radio-button value="total">按总数</el-radio-button>
+            </el-radio-group>
+            <el-input-number
+              v-if="aiTargetMode === 'perTool'"
+              v-model="aiTargetPerTool"
+              :min="1"
+              :max="5000"
+              class="target-input"
+            />
+            <el-input-number v-else v-model="aiTargetCount" :min="1" :max="5000" class="target-input" />
+            <span v-if="aiTargetMode === 'perTool'" class="hint">
+              条 × 已选 {{ selectedToolIds.length }} 个 Tool = 共 {{ aiTotalTarget }} 条
+              <span v-if="aiTotalTarget > 5000" class="hint-error">（超过单次上限 5000）</span>
+            </span>
+            <span v-else class="hint">按批调用 AI 接口，会消耗额度；失败/重复会如实报告，已成功样本保留。</span>
           </el-form-item>
           <el-form-item>
             <el-button
               type="primary"
               :loading="aiRunning"
-              :disabled="!projectId || !aiSettings?.configured"
+              :disabled="!projectId || !aiSettings?.configured || aiTotalTarget > 5000"
               @click="generateAI"
             >
               {{ aiRunning ? 'AI 生成中…' : '开始 AI 生成' }}
@@ -173,7 +203,7 @@
         class="block"
       />
       <el-descriptions :column="4" border>
-        <el-descriptions-item label="目标数量">{{ task.requested_count }}</el-descriptions-item>
+        <el-descriptions-item label="目标数量">{{ task.requested_count }}<span v-if="task.config.target_per_tool">（每 Tool {{ task.config.target_per_tool }} 条）</span></el-descriptions-item>
         <el-descriptions-item label="成功生成">{{ task.success_count }}</el-descriptions-item>
         <el-descriptions-item label="跳过重复">{{ task.skipped_count }}</el-descriptions-item>
         <el-descriptions-item label="失败">{{ task.failed_count }}</el-descriptions-item>
@@ -248,7 +278,31 @@ const languageOptions = [
 ]
 const languageWeights = ref<Record<string, number>>({ zh: 4, en: 4, mixed: 2 })
 const sampleTypes = ref<string[]>(['standard'])
+// 目标数量模式：默认按每个 Tool（每 Tool 10 条），记住上次选择。
+type TargetMode = 'perTool' | 'total'
+function loadTargetMode(key: string): TargetMode {
+  try {
+    return localStorage.getItem(key) === 'total' ? 'total' : 'perTool'
+  } catch {
+    return 'perTool'
+  }
+}
+function saveTargetMode(key: string, mode: TargetMode) {
+  try {
+    localStorage.setItem(key, mode)
+  } catch {
+    // 隐私模式等场景下忽略，页面状态仍有效。
+  }
+}
+const targetMode = ref<TargetMode>(loadTargetMode('generationTargetMode'))
+const targetPerTool = ref(10)
 const targetCount = ref(50)
+watch(targetMode, (mode) => saveTargetMode('generationTargetMode', mode))
+const templateTotalTarget = computed(() =>
+  targetMode.value === 'perTool'
+    ? targetPerTool.value * selectedToolIds.value.length
+    : targetCount.value,
+)
 const customTemplatesText = ref('')
 const generating = ref(false)
 const error = ref('')
@@ -256,7 +310,15 @@ const task = ref<GenerationTask | null>(null)
 
 const aiSettings = ref<AISettings | null>(null)
 const aiSampleTypes = ref<string[]>(['standard', 'colloquial'])
+const aiTargetMode = ref<TargetMode>(loadTargetMode('aiGenerationTargetMode'))
+const aiTargetPerTool = ref(10)
 const aiTargetCount = ref(100)
+watch(aiTargetMode, (mode) => saveTargetMode('aiGenerationTargetMode', mode))
+const aiTotalTarget = computed(() =>
+  aiTargetMode.value === 'perTool'
+    ? aiTargetPerTool.value * selectedToolIds.value.length
+    : aiTargetCount.value,
+)
 const aiRunning = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -420,7 +482,8 @@ async function generate() {
       languages: languages.value,
       language_weights: languageWeights.value,
       sample_types: sampleTypes.value,
-      target_count: targetCount.value,
+      target_count: targetMode.value === 'total' ? targetCount.value : 0,
+      target_per_tool: targetMode.value === 'perTool' ? targetPerTool.value : 0,
       custom_templates: customTemplatesText.value
         .split('\n')
         .map((line) => line.trim())
@@ -482,7 +545,8 @@ async function generateAI() {
       languages: languages.value,
       language_weights: languageWeights.value,
       sample_types: aiSampleTypes.value,
-      target_count: aiTargetCount.value,
+      target_count: aiTargetMode.value === 'total' ? aiTargetCount.value : 0,
+      target_per_tool: aiTargetMode.value === 'perTool' ? aiTargetPerTool.value : 0,
     })
     if (task.value.status === 'running') {
       startPolling(task.value.id)
@@ -579,6 +643,12 @@ onBeforeUnmount(stopPolling)
 }
 .weight-input {
   width: 86px;
+}
+.target-input {
+  margin-left: 10px;
+}
+.hint-error {
+  color: #f56c6c;
 }
 .tool-count {
   color: #909399;

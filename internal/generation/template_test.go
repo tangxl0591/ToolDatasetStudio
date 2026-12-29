@@ -291,3 +291,47 @@ func TestOneOfBranchesInSmallBatch(t *testing.T) {
 		t.Fatalf("前 12 条未覆盖 oneOf 两分支: %v", branches)
 	}
 }
+
+// 「按每个 Tool」模式下候选池前缀须均衡：语言 4:4:2 且每 Tool 条数偏差 ≤1。
+func TestGeneratePrefixPerToolBalance(t *testing.T) {
+	const toolCount = 10
+	tools := make([]model.Tool, toolCount)
+	for i := range tools {
+		tools[i] = model.Tool{
+			ID:          uint(i + 1),
+			Name:        fmt.Sprintf("tool_%02d", i+1),
+			Description: "test tool",
+			SchemaJSON:  `{"type":"object","properties":{"enabled":{"type":"boolean"},"level":{"type":"integer","minimum":0,"maximum":100}},"required":["enabled"]}`,
+		}
+	}
+	res := Generate(Request{
+		Tools:           tools,
+		Languages:       []string{"zh", "en", "mixed"},
+		LanguageWeights: map[string]int{"zh": 4, "en": 4, "mixed": 2},
+		SampleTypes:     []string{"standard", "colloquial", "concise", "boundary"},
+	})
+	if len(res.Candidates) < 100 {
+		t.Fatalf("候选池太小: %d", len(res.Candidates))
+	}
+	langCounts := map[string]int{}
+	toolCounts := map[string]int{}
+	for _, c := range res.Candidates[:100] {
+		langCounts[c.Language]++
+		toolCounts[c.ToolName]++
+	}
+	if langCounts["zh"] != 40 || langCounts["en"] != 40 || langCounts["mixed"] != 20 {
+		t.Errorf("前 100 条语言分布应为 40/40/20，得到 %v", langCounts)
+	}
+	min, max := 1<<30, 0
+	for _, tool := range tools {
+		if toolCounts[tool.Name] < min {
+			min = toolCounts[tool.Name]
+		}
+		if toolCounts[tool.Name] > max {
+			max = toolCounts[tool.Name]
+		}
+	}
+	if max-min > 1 {
+		t.Errorf("前 100 条每 Tool 条数偏差 %d（%d~%d），应 ≤1：%v", max-min, min, max, toolCounts)
+	}
+}

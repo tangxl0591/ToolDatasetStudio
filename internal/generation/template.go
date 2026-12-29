@@ -147,7 +147,7 @@ func Generate(req Request) Result {
 			break
 		}
 	}
-	unique = orderByLanguageWeights(unique, req.Languages, req.LanguageWeights)
+	unique = orderCandidatesBalanced(unique, req.Languages, req.LanguageWeights)
 	return Result{
 		Candidates: unique, Capacity: len(unique),
 		TemplateErrors: templateErrors, SkippedConflicts: skippedConflicts,
@@ -170,27 +170,18 @@ func roundRobin(buckets map[string][]Candidate, keys []string) []Candidate {
 	}
 }
 
-// orderByLanguageWeights 按语言权重重排候选池：语言内部保持原轮转顺序，
-// 任意前缀的语言占比都接近权重比例（默认中文:英文:中英混合=4:4:2），
-// 调用方截取目标数量即得对应比例；某语言候选耗尽后由其他语言补齐。
-func orderByLanguageWeights(candidates []Candidate, languages []string, weights map[string]int) []Candidate {
+// orderCandidatesBalanced 重排候选池，使任意前缀同时接近三重均衡：
+// 语言按权重比例（默认中文:英文:中英混合=4:4:2）、每 Tool 条数均衡、
+// 类型尽量轮转。调用方截取目标数量（尤其「按每个 Tool」模式）即得
+// 均衡分布；某语言/Tool 候选耗尽后由其余候选补齐。
+// 负样本不绑 Tool，按独立一类参与轮转，占比与此前一致（约每轮一条）。
+func orderCandidatesBalanced(candidates []Candidate, languages []string, weights map[string]int) []Candidate {
 	if len(candidates) == 0 {
 		return candidates
 	}
 	_, resolved, err := ResolveLanguageWeights(languages, weights)
 	if err != nil {
 		resolved = map[string]int{}
-	}
-	queues := map[string][]Candidate{}
-	var present []string
-	for _, c := range candidates {
-		if _, ok := queues[c.Language]; !ok {
-			present = append(present, c.Language)
-		}
-		queues[c.Language] = append(queues[c.Language], c)
-	}
-	if len(present) <= 1 {
-		return candidates
 	}
 	weightOf := func(lang string) int {
 		if w, ok := resolved[lang]; ok {
@@ -201,6 +192,31 @@ func orderByLanguageWeights(candidates []Candidate, languages []string, weights 
 			return w
 		}
 		return 1
+	}
+
+	// 按 语言|类型|Tool 分桶，桶内保持原顺序。
+	type bucket struct {
+		lang, sampleType, toolName string
+		queue                      []Candidate
+		cursor                     int
+		picked                     int
+		lastSeq                    int
+	}
+	bucketsByLang := map[string][]*bucket{}
+	bucketByKey := map[string]*bucket{}
+	var present []string
+	for _, c := range candidates {
+		key := c.Language + "|" + c.SampleType + "|" + c.ToolName
+		b, ok := bucketByKey[key]
+		if !ok {
+			b = &bucket{lang: c.Language, sampleType: c.SampleType, toolName: c.ToolName}
+			bucketByKey[key] = b
+			if _, seen := bucketsByLang[c.Language]; !seen {
+				present = append(present, c.Language)
+			}
+			bucketsByLang[c.Language] = append(bucketsByLang[c.Language], b)
+		}
+		b.queue = append(b.queue, c)
 	}
 	// 固定语言顺序保证可复现：zh/en/mixed 在前，其余按出现顺序。
 	sort.SliceStable(present, func(i, j int) bool {
@@ -215,42 +231,92 @@ func orderByLanguageWeights(candidates []Candidate, languages []string, weights 
 		}
 		return oi < oj
 	})
+	for _, lang := range present {
+		bs := bucketsByLang[lang]
+		sort.SliceStable(bs, func(i, j int) bool {
+			if bs[i].toolName != bs[j].toolName {
+				return bs[i].toolName < bs[j].toolName
+			}
+			return bs[i].sampleType < bs[j].sampleType
+		})
+	}
 	totalWeight := 0
+	remainingByLang := map[string]int{}
 	for _, lang := range present {
 		totalWeight += weightOf(lang)
+		for _, b := range bucketsByLang[lang] {
+			remainingByLang[lang] += len(b.queue)
+		}
 	}
-	if totalWeight == 0 {
-		return candidates
-	}
-	emitted := map[string]int{}
-	cursor := map[string]int{}
+
+	toolCount := map[string]int{}     // 全局每 Tool 已选数（负样本 toolName 为空，独立计数）
+	typeLangCount := map[string]int{} // 语言|类型 已选数
+	emittedByLang := map[string]int{}
 	out := make([]Candidate, 0, len(candidates))
+	seq := 0
 	for len(out) < len(candidates) {
-		best := ""
+		// 先按语言权重挑语言（赤字最大者优先，任意前缀占比接近比例）。
+		bestLang := ""
 		bestDeficit := math.Inf(-1)
 		for _, lang := range present {
-			if cursor[lang] >= len(queues[lang]) || weightOf(lang) == 0 {
+			if remainingByLang[lang] == 0 || weightOf(lang) == 0 || totalWeight == 0 {
 				continue
 			}
-			deficit := float64(weightOf(lang))/float64(totalWeight)*float64(len(out)+1) - float64(emitted[lang])
+			deficit := float64(weightOf(lang))/float64(totalWeight)*float64(len(out)+1) - float64(emittedByLang[lang])
 			if deficit > bestDeficit {
 				bestDeficit = deficit
-				best = lang
+				bestLang = lang
 			}
 		}
-		if best == "" {
-			// 剩余候选语言权重全为 0：排到最后，容量不足时才会被取到。
+		if bestLang == "" {
+			// 剩余候选语言权重全为 0：按原语言顺序排到最后。
 			for _, lang := range present {
-				for cursor[lang] < len(queues[lang]) {
-					out = append(out, queues[lang][cursor[lang]])
-					cursor[lang]++
+				if remainingByLang[lang] > 0 {
+					bestLang = lang
+					break
 				}
 			}
-			break
 		}
-		out = append(out, queues[best][cursor[best]])
-		cursor[best]++
-		emitted[best]++
+		// 语言内挑桶：每 Tool 条数最少优先，其次该类型在该语言下最少，
+		// 再其次本桶已选最少、最久未选。
+		var best *bucket
+		for _, b := range bucketsByLang[bestLang] {
+			if b.cursor >= len(b.queue) {
+				continue
+			}
+			if best == nil {
+				best = b
+				continue
+			}
+			switch {
+			case toolCount[b.toolName] != toolCount[best.toolName]:
+				if toolCount[b.toolName] < toolCount[best.toolName] {
+					best = b
+				}
+			case typeLangCount[b.lang+"|"+b.sampleType] != typeLangCount[best.lang+"|"+best.sampleType]:
+				if typeLangCount[b.lang+"|"+b.sampleType] < typeLangCount[best.lang+"|"+best.sampleType] {
+					best = b
+				}
+			case b.picked != best.picked:
+				if b.picked < best.picked {
+					best = b
+				}
+			case b.lastSeq < best.lastSeq:
+				best = b
+			}
+		}
+		if best == nil {
+			break // 不应发生：语言仍有剩余却无可用桶
+		}
+		seq++
+		out = append(out, best.queue[best.cursor])
+		best.cursor++
+		best.picked++
+		best.lastSeq = seq
+		toolCount[best.toolName]++
+		typeLangCount[best.lang+"|"+best.sampleType]++
+		emittedByLang[bestLang]++
+		remainingByLang[bestLang]--
 	}
 	return out
 }

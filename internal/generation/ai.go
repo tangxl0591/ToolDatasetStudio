@@ -180,7 +180,41 @@ func PlanAIItemsWithWeights(selected, all []model.Tool, languages []string, weig
 
 	items := make([]AIItem, 0, target)
 	perBucketCount := map[string]int{}
-	typeCursor := map[string]int{}
+	// Tool 均衡分配：主调用（普通/易混淆/边界等）与澄清意图分别计数，
+	// 每条都挑当前条数最少的 Tool（同数时挑该类型×语言下最少的、
+	// 最久未被选中的），保证任意前缀下每 Tool 条数偏差 ≤1。
+	// 若按桶键顺序轮转，多语言×多类型时排在前面的 Tool 会被反复选中、
+	// 后面的 Tool 可能一条都分不到。
+	mainToolCount := map[uint]int{}
+	intentToolCount := map[uint]int{}
+	typeLangToolCount := map[string]int{}
+	lastMainSeq := map[uint]int{}
+	lastIntentSeq := map[uint]int{}
+	seq := 0
+	pickTool := func(sampleType, lang string, counts, lastSeq map[uint]int) *model.Tool {
+		var best *model.Tool
+		for _, tool := range normalTools {
+			if best == nil {
+				best = tool
+				continue
+			}
+			key := sampleType + "|" + lang + "|" + fmt.Sprint(tool.ID)
+			bestKey := sampleType + "|" + lang + "|" + fmt.Sprint(best.ID)
+			switch {
+			case counts[tool.ID] != counts[best.ID]:
+				if counts[tool.ID] < counts[best.ID] {
+					best = tool
+				}
+			case typeLangToolCount[key] != typeLangToolCount[bestKey]:
+				if typeLangToolCount[key] < typeLangToolCount[bestKey] {
+					best = tool
+				}
+			case lastSeq[tool.ID] < lastSeq[best.ID]:
+				best = tool
+			}
+		}
+		return best
+	}
 	for _, lang := range languages {
 		var typeOrder []string
 		for _, t := range sampleTypes {
@@ -197,10 +231,26 @@ func PlanAIItemsWithWeights(selected, all []model.Tool, languages []string, weig
 				if n >= quotas[lang] {
 					break
 				}
-				typeKeys := keysByTypeLang[sampleType+"|"+lang]
-				cursorKey := sampleType + "|" + lang
-				key := typeKeys[typeCursor[cursorKey]%len(typeKeys)]
-				typeCursor[cursorKey]++
+				// 拒绝不绑 Tool；澄清按意图 Tool 均衡；其余按主调用 Tool 均衡。
+				var boundTool *model.Tool
+				seq++
+				switch sampleType {
+				case AITypeRejection:
+				case AITypeClarification:
+					boundTool = pickTool(sampleType, lang, intentToolCount, lastIntentSeq)
+					intentToolCount[boundTool.ID]++
+					lastIntentSeq[boundTool.ID] = seq
+				default:
+					boundTool = pickTool(sampleType, lang, mainToolCount, lastMainSeq)
+					mainToolCount[boundTool.ID]++
+					lastMainSeq[boundTool.ID] = seq
+				}
+				toolID := uint(0)
+				if boundTool != nil {
+					toolID = boundTool.ID
+					typeLangToolCount[sampleType+"|"+lang+"|"+fmt.Sprint(toolID)]++
+				}
+				key := fmt.Sprintf("%s|%s|tool%06d", sampleType, lang, toolID)
 				b := buckets[key]
 				count := perBucketCount[key]
 				perBucketCount[key]++
