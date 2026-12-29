@@ -51,8 +51,15 @@
         <el-form-item>
           <el-button type="primary" :loading="saving" @click="save">保存设置</el-button>
           <el-button :loading="testing" @click="test">测试连接</el-button>
+          <el-button :loading="capabilityTesting" :disabled="!form.base_url || !form.model" @click="capabilityTest">
+            模型能力测试
+          </el-button>
           <el-tag v-if="saved?.configured" type="success" class="status-tag">已配置</el-tag>
           <el-tag v-else type="info" class="status-tag">未配置</el-tag>
+          <div class="hint">
+            模型能力测试：用内置示例跑 30 条探针（中文/英文/中英混合各一批，串行），
+            测单批耗时、JSON 与语言遵从，给出是否够用及并发/超时建议；慢模型约 1–3 分钟，探针样本不入库。
+          </div>
         </el-form-item>
       </el-form>
 
@@ -69,6 +76,48 @@
           <span v-if="testResult.latency_ms !== undefined">（耗时 {{ testResult.latency_ms }} ms）</span>
         </template>
       </el-alert>
+
+      <el-card v-if="capability" shadow="never" class="block-top capability">
+        <template #header>
+          模型能力测试报告（{{ capability.model }}）
+          <el-tag :type="verdictTagType" class="status-tag">{{ capability.verdict }}</el-tag>
+        </template>
+        <div class="capability-summary">
+          平均批耗时 {{ seconds(capability.avg_batch_ms) }}，最慢批 {{ seconds(capability.max_batch_ms) }}；
+          JSON 解析成功率 {{ percent(capability.parse_success_rate) }}；
+          语言遵从率 {{ percent(capability.language_rate) }}。
+          建议并发 {{ capability.concurrency_label }}、超时 {{ capability.recommended_timeout_seconds }} 秒。
+          <el-button link type="primary" size="small" @click="applyCapabilityAdvice">填入建议值</el-button>
+        </div>
+        <el-table :data="capability.batches" size="small" class="block-top">
+          <el-table-column prop="language_label" label="语言" width="90" />
+          <el-table-column label="耗时" width="90">
+            <template #default="{ row }">{{ seconds(row.duration_ms) }}</template>
+          </el-table-column>
+          <el-table-column label="JSON 解析" width="100">
+            <template #default="{ row }">{{ row.parse_ok ? '成功' : '失败' }}</template>
+          </el-table-column>
+          <el-table-column label="返回条数" width="90">
+            <template #default="{ row }">{{ row.returned }} / {{ row.expected }}</template>
+          </el-table-column>
+          <el-table-column label="语言遵从" width="110">
+            <template #default="{ row }">{{ row.language_pass }} / {{ row.expected }}</template>
+          </el-table-column>
+          <el-table-column prop="error" label="错误" show-overflow-tooltip />
+        </el-table>
+        <div v-if="capability.examples.length" class="block-top">
+          <div class="capability-examples-title">示例说法</div>
+          <ul class="capability-examples">
+            <li v-for="(ex, i) in capability.examples" :key="i">
+              <el-tag size="small" type="info">{{ languageLabel(ex.language) }}</el-tag>
+              {{ ex.text }}
+            </li>
+          </ul>
+        </div>
+        <ul v-if="capability.notes.length" class="capability-notes">
+          <li v-for="(note, i) in capability.notes" :key="i">{{ note }}</li>
+        </ul>
+      </el-card>
     </el-card>
   </div>
 </template>
@@ -76,7 +125,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import { api, ApiError, type AISettings, type AITestResult } from '@/api/client'
+import { api, ApiError, type AISettings, type AITestResult, type AICapabilityReport } from '@/api/client'
 
 const saved = ref<AISettings | null>(null)
 const form = ref({
@@ -91,6 +140,24 @@ const error = ref('')
 const saving = ref(false)
 const testing = ref(false)
 const testResult = ref<AITestResult | null>(null)
+const capabilityTesting = ref(false)
+const capability = ref<AICapabilityReport | null>(null)
+
+const verdictTagType = computed(() => {
+  if (capability.value?.verdict === '够用') return 'success'
+  if (capability.value?.verdict === '勉强') return 'warning'
+  return 'danger'
+})
+
+function seconds(ms: number) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} 秒` : `${ms} ms`
+}
+function percent(rate: number) {
+  return `${Math.round(rate * 100)}%`
+}
+function languageLabel(lang: string) {
+  return lang === 'en' ? '英文' : lang === 'mixed' ? '中英混合' : '中文'
+}
 
 const keyPlaceholder = computed(() => {
   if (saved.value?.has_api_key) {
@@ -161,6 +228,26 @@ async function test() {
   }
 }
 
+async function capabilityTest() {
+  error.value = ''
+  capability.value = null
+  capabilityTesting.value = true
+  try {
+    capability.value = await api.capabilityTestAISettings({ ...form.value })
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.displayText() : '模型能力测试失败'
+  } finally {
+    capabilityTesting.value = false
+  }
+}
+
+function applyCapabilityAdvice() {
+  if (!capability.value) return
+  form.value.concurrency = capability.value.recommended_concurrency
+  form.value.timeout_seconds = capability.value.recommended_timeout_seconds
+  ElMessage.success('已填入建议并发与超时，点「保存设置」生效')
+}
+
 onMounted(load)
 </script>
 
@@ -198,5 +285,22 @@ onMounted(load)
 }
 .status-tag {
   margin-left: 12px;
+}
+.capability-summary {
+  line-height: 1.8;
+}
+.capability-examples-title {
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.capability-examples,
+.capability-notes {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.9;
+}
+.capability-notes {
+  margin-top: 10px;
+  color: #606266;
 }
 </style>

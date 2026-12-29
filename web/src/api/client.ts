@@ -239,6 +239,34 @@ export interface AITestResult {
   latency_ms?: number
 }
 
+export interface AICapabilityBatch {
+  language: string
+  language_label: string
+  duration_ms: number
+  request_ok: boolean
+  parse_ok: boolean
+  expected: number
+  returned: number
+  language_pass: number
+  language_rate: number
+  error?: string
+}
+
+export interface AICapabilityReport {
+  model: string
+  batches: AICapabilityBatch[]
+  avg_batch_ms: number
+  max_batch_ms: number
+  parse_success_rate: number
+  language_rate: number
+  examples: { language: string; sample_type: string; text: string }[]
+  verdict: string
+  recommended_concurrency: number
+  concurrency_label: string
+  recommended_timeout_seconds: number
+  notes: string[]
+}
+
 export interface BatchReviewResult {
   action: string
   total: number
@@ -381,6 +409,9 @@ export const api = {
     request<AISettings>('PUT', '/api/v1/settings/ai', input),
   testAISettings: (input: AISettingsInput) =>
     request<AITestResult>('POST', '/api/v1/settings/ai/test', input),
+  /** 模型能力测试：串行 3 批探针，慢模型可能 1–3 分钟，同步等待返回。 */
+  capabilityTestAISettings: (input: AISettingsInput) =>
+    request<AICapabilityReport>('POST', '/api/v1/settings/ai/capability-test', input),
 
   listSamples: (projectId: number, page: number, pageSize: number, filters: SampleFilters = {}) =>
     request<ListData<Sample>>(

@@ -54,6 +54,7 @@ func NewRouter(db *gorm.DB, exportsDir string, maxGenerationTarget int) *gin.Eng
 		apiGroup.GET("/settings/ai", s.getAISettings)
 		apiGroup.PUT("/settings/ai", s.updateAISettings)
 		apiGroup.POST("/settings/ai/test", s.testAISettings)
+		apiGroup.POST("/settings/ai/capability-test", s.capabilityTestAISettings)
 
 		apiGroup.GET("/projects/:id/samples", s.listSamples)
 		apiGroup.POST("/projects/:id/samples", s.createSample)
