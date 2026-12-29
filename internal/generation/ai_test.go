@@ -109,6 +109,8 @@ func TestParseAIResults(t *testing.T) {
 		{"纯数组", `[{"id":1,"text":"打开Wi-Fi"},{"id":2,"text":"关掉无线","reply":""}]`, 2, false},
 		{"代码块", "```json\n[{\"id\":1,\"text\":\"打开Wi-Fi\"}]\n```", 1, false},
 		{"前后废话", `好的，结果如下：[{"id":3,"text":"连一下办公室网络"}] 希望有帮助`, 1, false},
+		{"数组后跟英文说明含括号", `[{"id":1,"text":"打开Wi-Fi"}] Note: [done] C`, 1, false},
+		{"数组后跟数字说明", `[{"id":1,"text":"打开Wi-Fi"}] 4 items generated ]`, 1, false},
 		{"items包裹", `{"items":[{"id":1,"text":"打开Wi-Fi"}]}`, 1, false},
 		{"空文本过滤", `[{"id":1,"text":""},{"id":2,"text":"有效"}]`, 1, false},
 		{"非JSON", `我无法生成`, 0, true},

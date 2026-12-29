@@ -400,21 +400,27 @@ func ParseAIResults(content string) (map[int]AIResult, error) {
 	s = strings.TrimSpace(s)
 
 	var list []AIResult
-	if start, end := strings.Index(s, "["), strings.LastIndex(s, "]"); start >= 0 && end > start {
-		if err := json.Unmarshal([]byte(s[start:end+1]), &list); err != nil {
-			return nil, fmt.Errorf("AI 返回的 JSON 数组解析失败：%v", err)
+	// 用 Decoder 只读第一个 JSON 值，容忍数组后跟解释文字/多余括号
+	// （此前用 LastIndex("]") 切片，尾部文字含 ] 时会把垃圾一起切进来）。
+	decodeFirst := func(start int, v any) error {
+		if start < 0 {
+			return fmt.Errorf("not found")
 		}
-	} else if start, end := strings.Index(s, "{"), strings.LastIndex(s, "}"); start >= 0 && end > start {
+		return json.NewDecoder(strings.NewReader(s[start:])).Decode(v)
+	}
+	arrayErr := decodeFirst(strings.Index(s, "["), &list)
+	if arrayErr != nil {
 		var wrapped struct {
 			Items   []AIResult `json:"items"`
 			Results []AIResult `json:"results"`
 		}
-		if err := json.Unmarshal([]byte(s[start:end+1]), &wrapped); err != nil {
-			return nil, fmt.Errorf("AI 返回的 JSON 解析失败：%v", err)
+		if err := decodeFirst(strings.Index(s, "{"), &wrapped); err != nil {
+			if strings.Contains(s, "[") {
+				return nil, fmt.Errorf("AI 返回的 JSON 数组解析失败：%v", arrayErr)
+			}
+			return nil, fmt.Errorf("AI 返回内容中找不到 JSON 数组")
 		}
 		list = append(wrapped.Items, wrapped.Results...)
-	} else {
-		return nil, fmt.Errorf("AI 返回内容中找不到 JSON 数组")
 	}
 	out := map[int]AIResult{}
 	for _, r := range list {
