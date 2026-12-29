@@ -65,20 +65,30 @@ func toSampleDTO(sample *model.Sample, toolName string) sampleDTO {
 	}
 }
 
+type recentSampleDTO struct {
+	UserText  string    `json:"user_text"`
+	ToolName  string    `json:"tool_name"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
 type generationTaskDTO struct {
-	ID             uint            `json:"id"`
-	ProjectID      uint            `json:"project_id"`
-	Status         string          `json:"status"`
-	Config         json.RawMessage `json:"config"`
-	RequestedCount int             `json:"requested_count"`
-	SuccessCount   int             `json:"success_count"`
-	FailedCount    int             `json:"failed_count"`
-	SkippedCount   int             `json:"skipped_count"`
-	ErrorSummary   string          `json:"error_summary"`
-	StartedAt      *time.Time      `json:"started_at"`
-	FinishedAt     *time.Time      `json:"finished_at"`
-	CreatedAt      time.Time       `json:"created_at"`
-	UpdatedAt      time.Time       `json:"updated_at"`
+	ID                  uint              `json:"id"`
+	ProjectID           uint              `json:"project_id"`
+	Status              string            `json:"status"`
+	Config              json.RawMessage   `json:"config"`
+	RequestedCount      int               `json:"requested_count"`
+	SuccessCount        int               `json:"success_count"`
+	FailedCount         int               `json:"failed_count"`
+	SkippedCount        int               `json:"skipped_count"`
+	ErrorSummary        string            `json:"error_summary"`
+	LastBatchAt         *time.Time        `json:"last_batch_at"`
+	LastBatchDurationMs int64             `json:"last_batch_duration_ms"`
+	LastBatchSuccess    int               `json:"last_batch_success"`
+	RecentSamples       []recentSampleDTO `json:"recent_samples"`
+	StartedAt           *time.Time        `json:"started_at"`
+	FinishedAt          *time.Time        `json:"finished_at"`
+	CreatedAt           time.Time         `json:"created_at"`
+	UpdatedAt           time.Time         `json:"updated_at"`
 }
 
 func toGenerationTaskDTO(task *model.GenerationTask) generationTaskDTO {
@@ -87,9 +97,45 @@ func toGenerationTaskDTO(task *model.GenerationTask) generationTaskDTO {
 		Config:         json.RawMessage(task.ConfigJSON),
 		RequestedCount: task.RequestedCount, SuccessCount: task.SuccessCount,
 		FailedCount: task.FailedCount, SkippedCount: task.SkippedCount,
-		ErrorSummary: task.ErrorSummary, StartedAt: task.StartedAt,
-		FinishedAt: task.FinishedAt, CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt,
+		ErrorSummary:        task.ErrorSummary,
+		LastBatchAt:         task.LastBatchAt,
+		LastBatchDurationMs: task.LastBatchDurationMs,
+		LastBatchSuccess:    task.LastBatchSuccess,
+		RecentSamples:       []recentSampleDTO{},
+		StartedAt:           task.StartedAt,
+		FinishedAt:          task.FinishedAt, CreatedAt: task.CreatedAt, UpdatedAt: task.UpdatedAt,
 	}
+}
+
+// taskDTOWithRecent 在任务 DTO 上附最近生成的 5 条说法预览，
+// 让用户在生成页直接看到 AI 是否在回复、质量如何。
+func (s *Server) taskDTOWithRecent(task *model.GenerationTask) generationTaskDTO {
+	dto := toGenerationTaskDTO(task)
+	var samples []model.Sample
+	_ = s.db.Where("generation_task_id = ?", task.ID).
+		Order("id DESC").Limit(5).Find(&samples).Error
+	toolNames := map[uint]string{}
+	for _, sample := range samples {
+		name := ""
+		if sample.ToolID != nil {
+			if cached, ok := toolNames[*sample.ToolID]; ok {
+				name = cached
+			} else {
+				var tool model.Tool
+				if err := s.db.Select("name").First(&tool, *sample.ToolID).Error; err == nil {
+					name = tool.Name
+				}
+				toolNames[*sample.ToolID] = name
+			}
+		}
+		if name == "" {
+			name = validation.ToolNameFromMessages(sample.MessagesJSON)
+		}
+		dto.RecentSamples = append(dto.RecentSamples, recentSampleDTO{
+			UserText: sample.UserText, ToolName: name, CreatedAt: sample.CreatedAt,
+		})
+	}
+	return dto
 }
 
 // ---- 样本准备与校验 ----
@@ -1155,5 +1201,29 @@ func (s *Server) getGenerationTask(c *gin.Context) {
 		failInternal(c, err)
 		return
 	}
-	ok(c, http.StatusOK, toGenerationTaskDTO(&task))
+	ok(c, http.StatusOK, s.taskDTOWithRecent(&task))
+}
+
+// latestGenerationTask 返回项目最近一个生成任务（无任务时 data 为 null）。
+// 前端进入生成页时用它恢复显示：切走页面/关浏览器后回来，
+// 正在跑的任务继续轮询，已结束的也能看到结果。
+func (s *Server) latestGenerationTask(c *gin.Context) {
+	projectID, valid := parseID(c, "id")
+	if !valid {
+		return
+	}
+	if _, found := s.findProject(c, projectID); !found {
+		return
+	}
+	var task model.GenerationTask
+	err := s.db.Where("project_id = ?", projectID).Order("id DESC").First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		ok(c, http.StatusOK, nil)
+		return
+	}
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
+	ok(c, http.StatusOK, s.taskDTOWithRecent(&task))
 }

@@ -178,6 +178,10 @@ export interface GenerationTask {
   failed_count: number
   skipped_count: number
   error_summary: string
+  last_batch_at: string | null
+  last_batch_duration_ms: number
+  last_batch_success: number
+  recent_samples: { user_text: string; tool_name: string; created_at: string }[]
   started_at: string | null
   finished_at: string | null
   created_at: string
@@ -364,6 +368,9 @@ export const api = {
   createAIGenerationTask: (projectId: number, input: AIGenerationInput) =>
     request<GenerationTask>('POST', `/api/v1/projects/${projectId}/ai-generation-tasks`, input),
   getGenerationTask: (id: number) => request<GenerationTask>('GET', `/api/v1/generation-tasks/${id}`),
+  /** 项目最近一个生成任务（无任务时为 null），进生成页恢复显示用。 */
+  getLatestGenerationTask: (projectId: number) =>
+    request<GenerationTask | null>('GET', `/api/v1/projects/${projectId}/generation-tasks/latest`),
   retryGenerationTask: (id: number) =>
     request<GenerationTask>('POST', `/api/v1/generation-tasks/${id}/retry`),
 

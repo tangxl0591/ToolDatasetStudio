@@ -36,19 +36,23 @@ type Tool struct {
 
 // GenerationTask 是一次样本生成任务（第二期为模板生成，第三期扩展 AI 生成）。
 type GenerationTask struct {
-	ID             uint       `gorm:"primaryKey" json:"id"`
-	ProjectID      uint       `gorm:"not null;index" json:"project_id"`
-	Status         string     `gorm:"size:32;not null;index" json:"status"`
-	ConfigJSON     string     `gorm:"type:text;not null" json:"-"`
-	RequestedCount int        `gorm:"not null" json:"requested_count"`
-	SuccessCount   int        `gorm:"not null" json:"success_count"`
-	FailedCount    int        `gorm:"not null" json:"failed_count"`
-	SkippedCount   int        `gorm:"not null" json:"skipped_count"`
-	ErrorSummary   string     `gorm:"type:text" json:"error_summary"`
-	StartedAt      *time.Time `json:"started_at"`
-	FinishedAt     *time.Time `json:"finished_at"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID             uint   `gorm:"primaryKey" json:"id"`
+	ProjectID      uint   `gorm:"not null;index" json:"project_id"`
+	Status         string `gorm:"size:32;not null;index" json:"status"`
+	ConfigJSON     string `gorm:"type:text;not null" json:"-"`
+	RequestedCount int    `gorm:"not null" json:"requested_count"`
+	SuccessCount   int    `gorm:"not null" json:"success_count"`
+	FailedCount    int    `gorm:"not null" json:"failed_count"`
+	SkippedCount   int    `gorm:"not null" json:"skipped_count"`
+	ErrorSummary   string `gorm:"type:text" json:"error_summary"`
+	// 最近一批 AI 调用的完成时间/耗时/成功数，供前端显示「AI 是否在回复」。
+	LastBatchAt         *time.Time `json:"last_batch_at"`
+	LastBatchDurationMs int64      `gorm:"not null" json:"last_batch_duration_ms"`
+	LastBatchSuccess    int        `gorm:"not null" json:"last_batch_success"`
+	StartedAt           *time.Time `json:"started_at"`
+	FinishedAt          *time.Time `json:"finished_at"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
 
 	Project *Project `gorm:"foreignKey:ProjectID;constraint:OnDelete:CASCADE" json:"-"`
 }

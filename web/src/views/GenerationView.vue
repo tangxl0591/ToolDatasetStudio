@@ -211,6 +211,14 @@
         <el-descriptions-item label="开始时间">{{ task.started_at ? formatTime(task.started_at) : '—' }}</el-descriptions-item>
         <el-descriptions-item label="完成时间">{{ task.finished_at ? formatTime(task.finished_at) : '—' }}</el-descriptions-item>
       </el-descriptions>
+      <div v-if="task.config.source === 'ai'" class="batch-line">{{ batchLine }}</div>
+      <div v-if="task.recent_samples?.length" class="recent-samples">
+        <div class="recent-title">最近生成的说法</div>
+        <div v-for="(sample, i) in task.recent_samples" :key="i" class="recent-item">
+          <span class="recent-text">{{ sample.user_text }}</span>
+          <el-tag size="small" type="info">{{ sample.tool_name }}</el-tag>
+        </div>
+      </div>
       <el-alert
         v-if="task.error_summary"
         type="warning"
@@ -402,6 +410,44 @@ const taskTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
       return 'info'
   }
 })
+// 秒表：生成中每秒刷新「已等待」时长，让用户看到 AI 是否在回复。
+const nowMs = ref(Date.now())
+let tickTimer: ReturnType<typeof setInterval> | null = null
+function startTicking() {
+  if (tickTimer) return
+  tickTimer = setInterval(() => {
+    nowMs.value = Date.now()
+  }, 1000)
+}
+function stopTicking() {
+  if (tickTimer) {
+    clearInterval(tickTimer)
+    tickTimer = null
+  }
+}
+
+const batchLine = computed(() => {
+  const t = task.value
+  if (!t) return ''
+  const parts: string[] = []
+  if (t.last_batch_at) {
+    const dur = Math.max(1, Math.round(t.last_batch_duration_ms / 1000))
+    parts.push(
+      `最近一批完成于 ${formatTime(t.last_batch_at)}，耗时 ${dur}s，成功 ${t.last_batch_success} 条`,
+    )
+  }
+  if (t.status === 'running') {
+    const since = t.last_batch_at ?? t.started_at
+    const waited = since ? Math.max(0, Math.floor((nowMs.value - new Date(since).getTime()) / 1000)) : 0
+    parts.push(
+      t.last_batch_at
+        ? `正在等待下一批 AI 返回…（已等 ${waited}s）`
+        : `正在等待第一批 AI 返回…（已等 ${waited}s）`,
+    )
+  }
+  return parts.join('；')
+})
+
 const taskProgress = computed(() => {
   if (!task.value || task.value.requested_count === 0) return 0
   const done = task.value.success_count + task.value.failed_count + task.value.skipped_count
@@ -440,7 +486,31 @@ async function loadTools(preserveSelection = false) {
   }
 }
 
-watch(projectId, () => loadTools())
+watch(projectId, () => {
+  loadTools()
+  restoreLatestTask()
+})
+
+// 进入生成页/切换项目时恢复显示最近任务：生成在后端独立运行，
+// 切走页面不会中断，回来继续轮询；已结束的显示终态。
+async function restoreLatestTask() {
+  const pid = projectId.value
+  stopPolling()
+  task.value = null
+  aiRunning.value = false
+  if (!pid) return
+  try {
+    const latest = await api.getLatestGenerationTask(pid)
+    if (projectId.value !== pid || !latest) return
+    task.value = latest
+    if (latest.status === 'running') {
+      aiRunning.value = latest.config.source === 'ai'
+      startPolling(latest.id)
+    }
+  } catch {
+    // 恢复失败不影响新建生成。
+  }
+}
 
 async function loadGenerationLimits() {
   try {
@@ -514,10 +584,12 @@ function stopPolling() {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  stopTicking()
 }
 
 function startPolling(taskId: number) {
   stopPolling()
+  startTicking()
   pollTimer = setInterval(async () => {
     try {
       task.value = await api.getGenerationTask(taskId)
@@ -680,6 +752,32 @@ onBeforeUnmount(stopPolling)
   margin-top: 16px;
   display: flex;
   gap: 10px;
+}
+.batch-line {
+  margin-top: 12px;
+  color: #606266;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.recent-samples {
+  margin-top: 10px;
+}
+.recent-title {
+  color: #909399;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.recent-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0;
+  border-bottom: 1px solid #f0f0f0;
+  font-size: 13px;
+}
+.recent-text {
+  word-break: break-word;
 }
 .summary-lines {
   line-height: 1.7;

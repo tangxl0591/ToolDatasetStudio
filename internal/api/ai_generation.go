@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -237,15 +238,24 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 	for _, note := range notes {
 		addNote(note)
 	}
-	updateProgress := func() {
+	// updateProgress 落库进度；batchSuccess >= 0 时同时记录最近一批动态，
+	// 供前端显示「最近一批完成于…/耗时…/成功 N 条」。
+	updateProgress := func(batchStarted time.Time, batchSuccess int) {
 		mu.Lock()
 		suc, fai, ski := success, failed, skipped
 		summary := strings.Join(summaryLines, "\n")
 		mu.Unlock()
-		s.db.Model(&model.GenerationTask{}).Where("id = ?", taskID).Updates(map[string]any{
+		updates := map[string]any{
 			"success_count": suc, "failed_count": fai, "skipped_count": ski,
 			"error_summary": summary,
-		})
+		}
+		if batchSuccess >= 0 {
+			now := time.Now()
+			updates["last_batch_at"] = &now
+			updates["last_batch_duration_ms"] = now.Sub(batchStarted).Milliseconds()
+			updates["last_batch_success"] = batchSuccess
+		}
+		s.db.Model(&model.GenerationTask{}).Where("id = ?", taskID).Updates(updates)
 	}
 	reachedTarget := func() bool {
 		mu.Lock()
@@ -254,7 +264,7 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 	}
 
 	// insertResult 把一条 AI 说法组装成样本并落库，返回是否计入成功。
-	insertResult := func(item generation.AIItem, result generation.AIResult) {
+	insertResult := func(item generation.AIItem, result generation.AIResult) bool {
 		// 生成后语言校验：明显不符（如英文冒充中文）丢弃计失败，不入库。
 		if !generation.MatchesLanguage(result.Text, item.Language, item.Arguments) {
 			mu.Lock()
@@ -266,7 +276,7 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 					truncateRunes(result.Text, 60)))
 			}
 			mu.Unlock()
-			return
+			return false
 		}
 		args := make(map[string]any, len(item.Arguments))
 		for k, v := range item.Arguments {
@@ -291,11 +301,11 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 		mu.Lock()
 		defer mu.Unlock()
 		if success >= target || successByLanguage[item.Language] >= languageQuotas[item.Language] {
-			return
+			return false
 		}
 		if existing[sample.NormalizedHash] {
 			skipped++
-			return
+			return false
 		}
 		if hashes, ok := existingTextHashes[sample.NormalizedText]; ok && !hashes[sample.NormalizedHash] {
 			skipped++
@@ -304,7 +314,7 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 					"冲突预检跳过（%s）：%q 与已有样本同文本不同目标调用，未入库",
 					item.Tool.Name, truncateRunes(result.Text, 60)))
 			}
-			return
+			return false
 		}
 		if !validationResult.Valid {
 			failed++
@@ -317,14 +327,14 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 					"候选（%s）%q 校验失败：%s", item.Tool.Name,
 					truncateRunes(result.Text, 60), strings.Join(msgs, "；")))
 			}
-			return
+			return false
 		}
 		if err := s.db.Create(sample).Error; err != nil {
 			failed++
 			if len(summaryLines) < 20 {
 				summaryLines = append(summaryLines, "保存样本失败: "+err.Error())
 			}
-			return
+			return false
 		}
 		existing[sample.NormalizedHash] = true
 		if existingTextHashes[sample.NormalizedText] == nil {
@@ -333,6 +343,7 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 		existingTextHashes[sample.NormalizedText][sample.NormalizedHash] = true
 		success++
 		successByLanguage[item.Language]++
+		return true
 	}
 
 	client := ai.NewClient(settings)
@@ -351,18 +362,24 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 			if reachedTarget() {
 				return
 			}
+			batchStarted := time.Now()
 			results, err := s.callAIBatch(client, settings, batch)
 			if err != nil {
 				mu.Lock()
 				failed += len(batch)
 				mu.Unlock()
 				addNote(fmt.Sprintf("一批 %d 条生成失败：%s", len(batch), err.Error()))
-				updateProgress()
+				log.Printf("[AI生成] 任务 #%d 一批失败（%d 条，耗时 %s）：%s",
+					taskID, len(batch), time.Since(batchStarted).Round(time.Second), err.Error())
+				updateProgress(batchStarted, 0)
 				return
 			}
+			batchSuccess := 0
 			for _, item := range batch {
 				if result, ok := results[item.ID]; ok {
-					insertResult(item, result)
+					if insertResult(item, result) {
+						batchSuccess++
+					}
 				} else {
 					mu.Lock()
 					failed++
@@ -370,7 +387,12 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 					addNote(fmt.Sprintf("AI 未返回编号 %d（%s）的说法，计为失败", item.ID, item.Tool.Name))
 				}
 			}
-			updateProgress()
+			mu.Lock()
+			sucNow := success
+			mu.Unlock()
+			log.Printf("[AI生成] 任务 #%d 一批完成：耗时 %s，本批成功 %d/%d，累计成功 %d/%d",
+				taskID, time.Since(batchStarted).Round(time.Second), batchSuccess, len(batch), sucNow, target)
+			updateProgress(batchStarted, batchSuccess)
 		}(batch)
 	}
 	wg.Wait()
