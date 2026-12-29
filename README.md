@@ -296,6 +296,10 @@ Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式
 
 导入条目支持 OpenAI 风格 `{"type":"function","function":{...}}`（可附带非标准字段
 `category` 以保留分类），也接受扁平风格 `{"name":...,"description":...,"parameters":...}`。
+交接格式（带 `kind` / `training_observation` / `runtime_status` 等额外字段、参数类型
+大写如 `OBJECT` / `STRING`、无 `category`）可直接导入：额外字段被忽略，类型自动
+转小写，分类按 Tool 名称关键词推导（推不出为「未分类」，可在页面改）。单个 Tool
+对象（非数组）也能导入。
 
 ## 目录说明
 

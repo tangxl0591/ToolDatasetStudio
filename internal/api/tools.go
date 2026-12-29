@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -423,7 +424,8 @@ func (s *Server) importTools(c *gin.Context) {
 	})
 }
 
-// parseImportBody 接受 JSON 数组，或 {"tools": [...]} 包裹形式。
+// parseImportBody 接受 JSON 数组、{"tools": [...]} 包裹形式，
+// 或单个 Tool 对象（交接格式里摘出的一条也能直接导入）。
 func parseImportBody(body []byte) ([]json.RawMessage, error) {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
@@ -437,12 +439,20 @@ func parseImportBody(body []byte) ([]json.RawMessage, error) {
 		return items, nil
 	}
 	var wrapper struct {
-		Tools []json.RawMessage `json:"tools"`
+		Tools    []json.RawMessage `json:"tools"`
+		Name     string            `json:"name"`
+		Function json.RawMessage   `json:"function"`
 	}
-	if err := json.Unmarshal(body, &wrapper); err != nil || wrapper.Tools == nil {
+	if err := json.Unmarshal(body, &wrapper); err != nil {
 		return nil, errors.New("导入格式不正确：应为 Tools JSON 数组（OpenAI Function Calling 风格），或 {\"tools\": [...]}")
 	}
-	return wrapper.Tools, nil
+	if wrapper.Tools != nil {
+		return wrapper.Tools, nil
+	}
+	if wrapper.Name != "" || len(wrapper.Function) > 0 {
+		return []json.RawMessage{json.RawMessage(body)}, nil
+	}
+	return nil, errors.New("导入格式不正确：应为 Tools JSON 数组（OpenAI Function Calling 风格），或 {\"tools\": [...]}")
 }
 
 // parseImportItem 解析单个条目，返回错误字符串（空表示成功）。
@@ -467,17 +477,101 @@ func parseImportItem(raw json.RawMessage) (toolInput, string) {
 		if err := json.Unmarshal(probe.Function, &fn); err != nil {
 			return toolInput{}, "function 字段结构不正确"
 		}
-		return toolInput{
+		return normalizeImportInput(toolInput{
 			Name: fn.Name, Category: probe.Category,
 			Description: fn.Description, Parameters: fn.Parameters,
-		}, ""
+		}), ""
 	}
-	// 扁平风格
+	// 扁平风格。交接格式（kind / training_observation / runtime_status
+	// 等额外字段）也走这里：额外字段被忽略，参数类型大小写与缺失的
+	// category 在 normalizeImportInput 里补齐，无需手工转换。
 	var flat toolInput
 	if err := json.Unmarshal(raw, &flat); err != nil {
 		return toolInput{}, "条目结构不正确：缺少 function 字段，也不是扁平的 {name, description, parameters}"
 	}
-	return flat, ""
+	return normalizeImportInput(flat), ""
+}
+
+// normalizeImportInput 把导入条目清洗成平台内部形态：
+// 参数 Schema 里的大写类型（FunctionGemma / 交接格式的 OBJECT、STRING…）
+// 转小写；category 缺失时按 Tool 名称关键词推导，推不出则留空走默认「未分类」。
+func normalizeImportInput(in toolInput) toolInput {
+	in.Parameters = normalizeSchemaTypes(in.Parameters)
+	if strings.TrimSpace(in.Category) == "" {
+		in.Category = deriveCategory(in.Name)
+	}
+	return in
+}
+
+// normalizeSchemaTypes 递归把 Schema 中 "type" 的大写类型名转小写
+// （复用导出侧的 convertSchemaTypeCase，只动 type 的值，enum 等
+// 其他字符串原样保留）。解析失败时返回原文，让后续校验给出准确报错。
+func normalizeSchemaTypes(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		return raw
+	}
+	out, err := json.Marshal(convertSchemaTypeCase(doc, false))
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// deriveCategory 按名称关键词推导分类，规则与现有 Tool 集的分类命名对齐
+// （Wi-Fi / Display / App…），保证 hard 导出档的同类别易混淆分组不失效。
+// 推导不出返回空字符串，由校验层落默认「未分类」，用户可在页面改。
+func deriveCategory(name string) string {
+	n := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case n == "reject_request" || n == "request_clarification":
+		return "Control"
+	case strings.Contains(n, "wifi"):
+		return "Wi-Fi"
+	case strings.Contains(n, "bluetooth"):
+		return "Bluetooth"
+	case strings.Contains(n, "nfc"):
+		return "NFC"
+	case strings.Contains(n, "airplane") || strings.Contains(n, "mobile_data") ||
+		strings.Contains(n, "networking"):
+		return "Network"
+	case strings.Contains(n, "brightness") || strings.Contains(n, "display") ||
+		strings.Contains(n, "screen_rotation") || strings.Contains(n, "screen_timeout"):
+		return "Display"
+	case strings.Contains(n, "screenshot") || strings.Contains(n, "record_screen") ||
+		strings.Contains(n, "lock_screen"):
+		return "Screen"
+	case strings.Contains(n, "volume") || strings.Contains(n, "media_key"):
+		return "Sound"
+	case strings.Contains(n, "notification") || strings.Contains(n, "statusbar") ||
+		strings.Contains(n, "bubbles") || strings.Contains(n, "_dnd"):
+		return "Notification"
+	case strings.Contains(n, "battery") || strings.Contains(n, "power_off") ||
+		strings.Contains(n, "reboot") || strings.Contains(n, "restart_system") ||
+		strings.Contains(n, "hang_system") || strings.Contains(n, "stay_awake") ||
+		strings.Contains(n, "power_saver") || strings.Contains(n, "low_power"):
+		return "Battery & Power"
+	case strings.Contains(n, "location"):
+		return "Location"
+	case strings.Contains(n, "_user") || strings.HasPrefix(n, "user_"):
+		return "User"
+	case strings.Contains(n, "quick_settings") || strings.Contains(n, "auto_rotate") ||
+		strings.Contains(n, "raw_setting") || strings.Contains(n, "system_property") ||
+		strings.Contains(n, "press_key") || strings.Contains(n, "broadcast_intent") ||
+		strings.HasPrefix(n, "content_") || n == "start_activity" || n == "start_service":
+		return "System"
+	case strings.Contains(n, "_app") || strings.HasPrefix(n, "app_") ||
+		strings.Contains(n, "apk") || strings.Contains(n, "permission") ||
+		strings.Contains(n, "standby_bucket"):
+		return "App"
+	default:
+		return ""
+	}
 }
 
 // exportTools 导出项目全部 Tools 为 JSON 数组。
