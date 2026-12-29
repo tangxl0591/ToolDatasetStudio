@@ -990,7 +990,7 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 	if targetCount == 0 {
 		targetCount = in.Count
 	}
-	target, errMsg := resolveGenerationTarget(targetCount, in.TargetPerTool, len(tools))
+	target, errMsg := resolveGenerationTarget(s.maxGenerationTarget, targetCount, in.TargetPerTool, len(tools))
 	if errMsg != "" {
 		fail(c, http.StatusBadRequest, CodeBadRequest, errMsg, nil)
 		return

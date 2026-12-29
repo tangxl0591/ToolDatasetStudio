@@ -173,7 +173,7 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 	if needsNormal && normalCount == 0 {
 		return nil, "请至少选择一个普通 Tool（仅生成不支持请求/拒绝样本时可不选）"
 	}
-	target, errMsg := resolveGenerationTarget(in.TargetCount, in.TargetPerTool, len(selected))
+	target, errMsg := resolveGenerationTarget(s.maxGenerationTarget, in.TargetCount, in.TargetPerTool, len(selected))
 	if errMsg != "" {
 		return nil, errMsg
 	}

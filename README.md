@@ -103,7 +103,11 @@ server:
 storage:
   data_dir: "data"      # 相对路径相对于配置文件所在目录
   exports_dir: "exports"
+generation:
+  max_target: 20000     # 单次生成（模板/AI 共用）总目标上限，默认 20000
 ```
+
+`generation.max_target` 未写或写 0/负数时用默认值 20000，修改后重启程序生效。
 
 默认仅本机可访问；改成 `0.0.0.0` 后同网段设备可通过本机 IP 访问，
 请只在可信网络中这样做（当前版本无登录鉴权）。

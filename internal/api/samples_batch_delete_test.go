@@ -38,7 +38,7 @@ func setupBatchDeleteTest(t *testing.T) (*gin.Engine, *gorm.DB, uint, uint) {
 	if err := db.Create(&p2).Error; err != nil {
 		t.Fatalf("建项目失败: %v", err)
 	}
-	return NewRouter(db, t.TempDir()), db, p1.ID, p2.ID
+	return NewRouter(db, t.TempDir(), 0), db, p1.ID, p2.ID
 }
 
 func makeSample(t *testing.T, db *gorm.DB, projectID uint, text string) uint {

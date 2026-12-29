@@ -30,13 +30,14 @@ func TestResolveGenerationTarget(t *testing.T) {
 		{"按每Tool换算", 0, 10, 135, 1350, false},
 		{"两者同传以每Tool为准", 100, 10, 12, 120, false},
 		{"每Tool但未选Tool", 0, 10, 0, 0, true},
-		{"换算超上限", 0, 40, 135, 0, true},
+		{"换算超上限", 0, 200, 135, 0, true},
 		{"总数为零", 0, 0, 10, 0, true},
-		{"总数超上限", 5001, 0, 10, 0, true},
+		{"总数超上限", 20001, 0, 10, 0, true},
+		{"总数恰达上限", 20000, 0, 10, 20000, false},
 		{"每Tool为负", 100, -1, 10, 0, true},
 	}
 	for _, c := range cases {
-		got, errMsg := resolveGenerationTarget(c.targetCount, c.perTool, c.n)
+		got, errMsg := resolveGenerationTarget(20000, c.targetCount, c.perTool, c.n)
 		if c.wantErr && errMsg == "" {
 			t.Errorf("%s：应报错，得到 %d", c.name, got)
 		}
@@ -76,7 +77,7 @@ func setupTargetPerToolTest(t *testing.T) (*gin.Engine, *gorm.DB, uint, []uint) 
 		}
 		toolIDs = append(toolIDs, tool.ID)
 	}
-	return NewRouter(db, t.TempDir()), db, project.ID, toolIDs
+	return NewRouter(db, t.TempDir(), 0), db, project.ID, toolIDs
 }
 
 func postJSON(t *testing.T, r *gin.Engine, path, body string) (int, map[string]any) {
@@ -209,5 +210,29 @@ func TestAIGenerationTargetPerToolConfigAndRetry(t *testing.T) {
 	_ = json.Unmarshal([]byte(retryTask.ConfigJSON), &config)
 	if config["target_per_tool"] != float64(5) {
 		t.Errorf("重试 config 应保留 target_per_tool=5，得到 %v", config)
+	}
+}
+
+func TestResolveGenerationTargetCustomMax(t *testing.T) {
+	if got, errMsg := resolveGenerationTarget(100, 100, 0, 10); errMsg != "" || got != 100 {
+		t.Errorf("上限100时目标100应通过，得到 %d/%q", got, errMsg)
+	}
+	_, errMsg := resolveGenerationTarget(100, 101, 0, 10)
+	if !strings.Contains(errMsg, "100") {
+		t.Errorf("上限100时目标101应报错且文案含100，得到 %q", errMsg)
+	}
+	_, errMsg = resolveGenerationTarget(100, 0, 60, 2)
+	if !strings.Contains(errMsg, "单次上限 100") {
+		t.Errorf("按每Tool换算超上限文案应含配置值，得到 %q", errMsg)
+	}
+}
+
+func TestGenerationLimitsEndpoint(t *testing.T) {
+	r, _, _, _ := setupTargetPerToolTest(t) // NewRouter 上限传 0 → 默认
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/generation-limits", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_target":20000`) {
+		t.Errorf("默认上限接口应返回 20000，得到 %d %s", rec.Code, rec.Body.String())
 	}
 }

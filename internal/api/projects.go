@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 
+	"tooldatasetstudio/internal/config"
 	"tooldatasetstudio/internal/model"
 	"tooldatasetstudio/internal/validation"
 )
@@ -20,11 +21,23 @@ import (
 type Server struct {
 	db         *gorm.DB
 	exportsDir string
+	// maxGenerationTarget 是单次生成总目标上限（config.yaml 的
+	// generation.max_target，<=0 时回退默认 20000）。
+	maxGenerationTarget int
 }
 
-// NewServer 创建 API Server。exportsDir 是数据集导出包的落盘目录。
-func NewServer(db *gorm.DB, exportsDir string) *Server {
-	return &Server{db: db, exportsDir: exportsDir}
+// NewServer 创建 API Server。exportsDir 是数据集导出包的落盘目录，
+// maxGenerationTarget 是单次生成总目标上限（<=0 用默认值）。
+func NewServer(db *gorm.DB, exportsDir string, maxGenerationTarget int) *Server {
+	if maxGenerationTarget <= 0 {
+		maxGenerationTarget = config.DefaultGenerationMaxTarget
+	}
+	return &Server{db: db, exportsDir: exportsDir, maxGenerationTarget: maxGenerationTarget}
+}
+
+// generationLimits 返回生成页需要的上限配置（前端不再写死）。
+func (s *Server) generationLimits(c *gin.Context) {
+	ok(c, http.StatusOK, gin.H{"max_target": s.maxGenerationTarget})
 }
 
 // ---- DTO ----

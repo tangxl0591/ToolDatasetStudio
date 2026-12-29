@@ -33,6 +33,7 @@ func main() {
 	log.Printf("配置来源: %s", cfg.Source)
 	log.Printf("数据目录: %s", cfg.DataDirAbs())
 	log.Printf("导出目录: %s", cfg.ExportsDirAbs())
+	log.Printf("单次生成上限: %d 条（config.yaml 的 generation.max_target）", cfg.Generation.MaxTarget)
 
 	db, err := storage.Open(cfg)
 	if err != nil {
@@ -44,7 +45,7 @@ func main() {
 	}
 	srv := &http.Server{
 		Addr:              cfg.Addr(),
-		Handler:           api.NewRouter(db, cfg.ExportsDirAbs()),
+		Handler:           api.NewRouter(db, cfg.ExportsDirAbs(), cfg.Generation.MaxTarget),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

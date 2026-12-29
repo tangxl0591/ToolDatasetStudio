@@ -94,13 +94,13 @@
               v-if="targetMode === 'perTool'"
               v-model="targetPerTool"
               :min="1"
-              :max="5000"
+              :max="maxTarget"
               class="target-input"
             />
-            <el-input-number v-else v-model="targetCount" :min="1" :max="5000" class="target-input" />
+            <el-input-number v-else v-model="targetCount" :min="1" :max="maxTarget" class="target-input" />
             <span v-if="targetMode === 'perTool'" class="hint">
               条 × 已选 {{ selectedToolIds.length }} 个 Tool = 共 {{ templateTotalTarget }} 条
-              <span v-if="templateTotalTarget > 5000" class="hint-error">（超过单次上限 5000）</span>
+              <span v-if="templateTotalTarget > maxTarget" class="hint-error">（超过单次上限 {{ maxTarget }}）</span>
             </span>
             <span v-else class="hint">模板与参数组合不足时如实报告实际生成数，不重复凑数。</span>
           </el-form-item>
@@ -114,7 +114,7 @@
             <div class="hint-block">可用占位符：参数名、{tool_name}、{tool_description}、{category}。布尔参数会渲染为开启/关闭或 on/off。</div>
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning || templateTotalTarget > 5000" @click="generate">
+            <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning || templateTotalTarget > maxTarget" @click="generate">
               开始模板生成
             </el-button>
             <el-button :disabled="!projectId" @click="goSamples">查看样本</el-button>
@@ -166,13 +166,13 @@
               v-if="aiTargetMode === 'perTool'"
               v-model="aiTargetPerTool"
               :min="1"
-              :max="5000"
+              :max="maxTarget"
               class="target-input"
             />
-            <el-input-number v-else v-model="aiTargetCount" :min="1" :max="5000" class="target-input" />
+            <el-input-number v-else v-model="aiTargetCount" :min="1" :max="maxTarget" class="target-input" />
             <span v-if="aiTargetMode === 'perTool'" class="hint">
               条 × 已选 {{ selectedToolIds.length }} 个 Tool = 共 {{ aiTotalTarget }} 条
-              <span v-if="aiTotalTarget > 5000" class="hint-error">（超过单次上限 5000）</span>
+              <span v-if="aiTotalTarget > maxTarget" class="hint-error">（超过单次上限 {{ maxTarget }}）</span>
             </span>
             <span v-else class="hint">按批调用 AI 接口，会消耗额度；失败/重复会如实报告，已成功样本保留。</span>
           </el-form-item>
@@ -180,7 +180,7 @@
             <el-button
               type="primary"
               :loading="aiRunning"
-              :disabled="!projectId || !aiSettings?.configured || aiTotalTarget > 5000"
+              :disabled="!projectId || !aiSettings?.configured || aiTotalTarget > maxTarget"
               @click="generateAI"
             >
               {{ aiRunning ? 'AI 生成中…' : '开始 AI 生成' }}
@@ -294,6 +294,8 @@ function saveTargetMode(key: string, mode: TargetMode) {
     // 隐私模式等场景下忽略，页面状态仍有效。
   }
 }
+// 单次生成上限来自后端 config.yaml 的 generation.max_target，接口失败回退 20000。
+const maxTarget = ref(20000)
 const targetMode = ref<TargetMode>(loadTargetMode('generationTargetMode'))
 const targetPerTool = ref(10)
 const targetCount = ref(50)
@@ -440,6 +442,15 @@ async function loadTools(preserveSelection = false) {
 
 watch(projectId, () => loadTools())
 
+async function loadGenerationLimits() {
+  try {
+    const limits = await api.getGenerationLimits()
+    if (limits.max_target > 0) maxTarget.value = limits.max_target
+  } catch {
+    // 保持默认 20000，后端校验仍以配置为准。
+  }
+}
+
 async function loadAISettings() {
   try {
     aiSettings.value = await api.getAISettings()
@@ -585,7 +596,10 @@ function goReview() {
   if (projectId.value) router.push({ path: '/review', query: { projectId: projectId.value } })
 }
 
-onMounted(loadAISettings)
+onMounted(() => {
+  loadAISettings()
+  loadGenerationLimits()
+})
 onBeforeUnmount(stopPolling)
 </script>
 

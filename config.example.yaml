@@ -13,3 +13,8 @@ storage:
   # 相对路径相对于配置文件所在目录；使用默认配置时相对于程序所在目录。
   data_dir: "data"
   exports_dir: "exports"
+
+generation:
+  # 单次生成（模板/AI 共用）总目标上限，默认 20000。
+  # 未写或写 0/负数时用默认值；修改后重启程序生效。
+  max_target: 20000

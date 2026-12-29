@@ -367,6 +367,8 @@ export const api = {
   retryGenerationTask: (id: number) =>
     request<GenerationTask>('POST', `/api/v1/generation-tasks/${id}/retry`),
 
+  getGenerationLimits: () =>
+    request<{ max_target: number }>('GET', '/api/v1/generation-limits'),
   getAISettings: () => request<AISettings>('GET', '/api/v1/settings/ai'),
   updateAISettings: (input: AISettingsInput) =>
     request<AISettings>('PUT', '/api/v1/settings/ai', input),

@@ -19,6 +19,10 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// DefaultGenerationMaxTarget 是单次生成总目标上限的默认值，
+// config.yaml 的 generation.max_target 未写或写 0/负数时使用。
+const DefaultGenerationMaxTarget = 20000
+
 // Config 是应用配置。
 type Config struct {
 	Server struct {
@@ -29,6 +33,10 @@ type Config struct {
 		DataDir    string `yaml:"data_dir"`
 		ExportsDir string `yaml:"exports_dir"`
 	} `yaml:"storage"`
+	Generation struct {
+		// MaxTarget 是单次生成（模板/AI 共用）总目标上限。
+		MaxTarget int `yaml:"max_target"`
+	} `yaml:"generation"`
 
 	// BaseDir 是相对路径的解析基准目录（绝对路径）。
 	BaseDir string `yaml:"-"`
@@ -43,6 +51,7 @@ func Default() *Config {
 	c.Server.Port = 8080
 	c.Storage.DataDir = "data"
 	c.Storage.ExportsDir = "exports"
+	c.Generation.MaxTarget = DefaultGenerationMaxTarget
 	return c
 }
 
@@ -112,6 +121,10 @@ func (c *Config) validate() error {
 	}
 	if c.Storage.ExportsDir == "" {
 		c.Storage.ExportsDir = "exports"
+	}
+	// 未写或写 0/负数都回退默认值，不报错打断启动。
+	if c.Generation.MaxTarget <= 0 {
+		c.Generation.MaxTarget = DefaultGenerationMaxTarget
 	}
 	return nil
 }

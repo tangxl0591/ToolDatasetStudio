@@ -17,9 +17,10 @@ import (
 const maxBodyBytes = 5 << 20 // 5 MB
 
 // NewRouter 组装 Gin 路由：/api/v1 接口 + 前端静态页面（SPA fallback）。
-// exportsDir 是数据集导出包的落盘目录。
-func NewRouter(db *gorm.DB, exportsDir string) *gin.Engine {
-	s := NewServer(db, exportsDir)
+// exportsDir 是数据集导出包的落盘目录，maxGenerationTarget 是单次
+// 生成总目标上限（config.yaml 的 generation.max_target，<=0 用默认值）。
+func NewRouter(db *gorm.DB, exportsDir string, maxGenerationTarget int) *gin.Engine {
+	s := NewServer(db, exportsDir, maxGenerationTarget)
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
 
@@ -27,6 +28,7 @@ func NewRouter(db *gorm.DB, exportsDir string) *gin.Engine {
 	apiGroup.Use(limitBody(maxBodyBytes))
 	{
 		apiGroup.GET("/stats/overview", s.statsOverview)
+		apiGroup.GET("/generation-limits", s.generationLimits)
 
 		apiGroup.GET("/projects", s.listProjects)
 		apiGroup.POST("/projects", s.createProject)
