@@ -99,6 +99,79 @@ func (s *Server) retryGenerationTask(c *gin.Context) {
 	ok(c, http.StatusCreated, toGenerationTaskDTO(newTask))
 }
 
+// registerTaskCancel 登记运行中任务的取消函数（启动 goroutine 前调用，
+// 避免任务刚创建、goroutine 未跑时取消请求找不到注册表）。
+func (s *Server) registerTaskCancel(taskID uint, cancel context.CancelFunc) {
+	s.taskCancelsMu.Lock()
+	defer s.taskCancelsMu.Unlock()
+	if s.taskCancels == nil {
+		s.taskCancels = map[uint]context.CancelFunc{}
+	}
+	s.taskCancels[taskID] = cancel
+}
+
+func (s *Server) unregisterTaskCancel(taskID uint) {
+	s.taskCancelsMu.Lock()
+	defer s.taskCancelsMu.Unlock()
+	delete(s.taskCancels, taskID)
+}
+
+// cancelGenerationTask 停止运行中的 AI 生成任务：不再发新批、正在飞的
+// 请求经 context 取消，已入库样本保留，任务终态 cancelled。
+// 重复取消或取消已结束任务直接返回当前任务（幂等，不报错）。
+func (s *Server) cancelGenerationTask(c *gin.Context) {
+	projectID, valid := parseID(c, "id")
+	if !valid {
+		return
+	}
+	taskID, valid := parseID(c, "taskId")
+	if !valid {
+		return
+	}
+	if _, found := s.findProject(c, projectID); !found {
+		return
+	}
+	var task model.GenerationTask
+	err := s.db.Where("id = ? AND project_id = ?", taskID, projectID).First(&task).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		failNotFound(c, "生成任务")
+		return
+	}
+	if err != nil {
+		failInternal(c, err)
+		return
+	}
+	if task.Status != "running" {
+		ok(c, http.StatusOK, s.taskDTOWithRecent(&task))
+		return
+	}
+	s.taskCancelsMu.Lock()
+	cancel, registered := s.taskCancels[taskID]
+	s.taskCancelsMu.Unlock()
+	if registered {
+		// 只发取消信号，终态由后台 goroutine 收尾后落库（计数准确），
+		// 前端继续轮询到 cancelled。
+		cancel()
+		ok(c, http.StatusOK, s.taskDTOWithRecent(&task))
+		return
+	}
+	// running 但注册表没有：服务重启后遗留的孤儿任务，没有 goroutine
+	// 会收尾，直接标记已停止。
+	finished := time.Now()
+	summary := fmt.Sprintf("已由用户停止：目标 %d 条，已成功保留 %d 条（失败 %d 条，跳过重复/冲突 %d 条），可点「重试」按原配置再生成一批",
+		task.RequestedCount, task.SuccessCount, task.FailedCount, task.SkippedCount)
+	if task.ErrorSummary != "" {
+		summary += "\n" + task.ErrorSummary
+	}
+	s.db.Model(&model.GenerationTask{}).
+		Where("id = ? AND status = ?", taskID, "running").
+		Updates(map[string]any{
+			"status": "cancelled", "error_summary": summary, "finished_at": &finished,
+		})
+	_ = s.db.First(&task, taskID).Error
+	ok(c, http.StatusOK, s.taskDTOWithRecent(&task))
+}
+
 // startAIGeneration 校验输入、建任务并启动后台执行。errMsg 非空表示输入不合法。
 func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model.GenerationTask, string) {
 	languages := in.Languages
@@ -196,12 +269,16 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 		return nil, "创建生成任务失败，请稍后重试"
 	}
 
-	go s.runAIGeneration(task.ID, projectID, selected, allTools, languages, languageWeights, sampleTypes, target, settings)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.registerTaskCancel(task.ID, cancel)
+	go s.runAIGeneration(ctx, cancel, task.ID, projectID, selected, allTools, languages, languageWeights, sampleTypes, target, settings)
 	return &task, ""
 }
 
-func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []model.Tool,
+func (s *Server) runAIGeneration(ctx context.Context, cancel context.CancelFunc, taskID, projectID uint, selected, allTools []model.Tool,
 	languages []string, languageWeights map[string]int, sampleTypes []string, target int, settings ai.Settings) {
+	defer s.unregisterTaskCancel(taskID)
+	defer cancel()
 
 	// 多规划约 10% 候选补偿重复/失败，成功达到目标后不再发起新批次。
 	planTarget := target + max(5, target/10)
@@ -350,21 +427,31 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 	batches := generation.GroupAIItemsByLanguage(items, aiBatchSize)
 	sem := make(chan struct{}, settings.Concurrency)
 	var wg sync.WaitGroup
+dispatch:
 	for _, batch := range batches {
-		if reachedTarget() {
+		if reachedTarget() || ctx.Err() != nil {
 			break
 		}
+		// 等并发槽位时也要响应取消，否则停止后派发循环会卡在 sem 上。
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(batch []generation.AIItem) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if reachedTarget() {
+			if reachedTarget() || ctx.Err() != nil {
 				return
 			}
 			batchStarted := time.Now()
-			results, err := s.callAIBatch(client, settings, batch)
+			results, err := s.callAIBatch(ctx, client, settings, batch)
 			if err != nil {
+				if ctx.Err() != nil {
+					// 用户停止导致的中断不计失败、不写失败摘要。
+					return
+				}
 				mu.Lock()
 				failed += len(batch)
 				mu.Unlock()
@@ -376,6 +463,9 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 			}
 			batchSuccess := 0
 			for _, item := range batch {
+				if ctx.Err() != nil {
+					break
+				}
 				if result, ok := results[item.ID]; ok {
 					if insertResult(item, result) {
 						batchSuccess++
@@ -413,6 +503,12 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 	switch {
 	case suc >= target:
 		status = "completed"
+	case ctx.Err() != nil:
+		status = "cancelled"
+		lines = append([]string{fmt.Sprintf(
+			"已由用户停止：目标 %d 条，已成功保留 %d 条（失败 %d 条，跳过重复/冲突 %d 条），可点「重试」按原配置再生成一批",
+			target, suc, fai, ski)}, lines...)
+		log.Printf("[AI生成] 任务 #%d 已由用户停止，保留成功 %d/%d 条", taskID, suc, target)
 	case suc > 0:
 		status = "partial"
 		lines = append([]string{fmt.Sprintf(
@@ -431,10 +527,14 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 }
 
 // callAIBatch 调用 AI 生成一批说法；返回解析失败或缺编号时降级重试一次。
-func (s *Server) callAIBatch(client *ai.Client, settings ai.Settings, batch []generation.AIItem) (map[int]generation.AIResult, error) {
-	results, err := s.callAIBatchOnce(client, settings, batch, false)
+// ctx 取消（用户停止）后不再重试，直接返回。
+func (s *Server) callAIBatch(ctx context.Context, client *ai.Client, settings ai.Settings, batch []generation.AIItem) (map[int]generation.AIResult, error) {
+	results, err := s.callAIBatchOnce(ctx, client, settings, batch, false)
 	if err == nil && len(results) >= len(batch) {
 		return results, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if err != nil {
 		// 传输/鉴权类错误重试无意义，直接返回；格式错误降级重试。
@@ -442,7 +542,7 @@ func (s *Server) callAIBatch(client *ai.Client, settings ai.Settings, batch []ge
 		if errors.As(err, &aiErr) && aiErr.Kind != ai.KindFormat {
 			return nil, err
 		}
-		retry, retryErr := s.callAIBatchOnce(client, settings, batch, true)
+		retry, retryErr := s.callAIBatchOnce(ctx, client, settings, batch, true)
 		if retryErr != nil {
 			return nil, retryErr
 		}
@@ -455,7 +555,7 @@ func (s *Server) callAIBatch(client *ai.Client, settings ai.Settings, batch []ge
 			missing = append(missing, item)
 		}
 	}
-	retry, retryErr := s.callAIBatchOnce(client, settings, missing, true)
+	retry, retryErr := s.callAIBatchOnce(ctx, client, settings, missing, true)
 	if retryErr == nil {
 		for id, r := range retry {
 			results[id] = r
@@ -464,12 +564,13 @@ func (s *Server) callAIBatch(client *ai.Client, settings ai.Settings, batch []ge
 	return results, nil
 }
 
-func (s *Server) callAIBatchOnce(client *ai.Client, settings ai.Settings, batch []generation.AIItem, strict bool) (map[int]generation.AIResult, error) {
+func (s *Server) callAIBatchOnce(ctx context.Context, client *ai.Client, settings ai.Settings, batch []generation.AIItem, strict bool) (map[int]generation.AIResult, error) {
 	system, user := generation.BuildAIPrompt(batch)
 	if strict {
 		user += "\n\n注意：上一次返回无法解析。这次必须只返回 JSON 数组本身，不要代码块、不要解释文字。"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(),
+	// 超时叠加在任务 ctx 上：用户停止时在飞请求立即中断。
+	ctx, cancel := context.WithTimeout(ctx,
 		time.Duration(settings.TimeoutSeconds)*time.Second)
 	defer cancel()
 	content, err := client.Chat(ctx, []ai.Message{

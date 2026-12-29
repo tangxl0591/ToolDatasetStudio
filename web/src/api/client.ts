@@ -401,6 +401,9 @@ export const api = {
     request<GenerationTask | null>('GET', `/api/v1/projects/${projectId}/generation-tasks/latest`),
   retryGenerationTask: (id: number) =>
     request<GenerationTask>('POST', `/api/v1/generation-tasks/${id}/retry`),
+  /** 停止运行中的 AI 生成：已生成样本保留，任务终态 cancelled。 */
+  cancelGenerationTask: (projectId: number, taskId: number) =>
+    request<GenerationTask>('POST', `/api/v1/projects/${projectId}/generation-tasks/${taskId}/cancel`),
 
   getGenerationLimits: () =>
     request<{ max_target: number }>('GET', '/api/v1/generation-limits'),

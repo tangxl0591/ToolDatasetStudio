@@ -50,6 +50,7 @@ func NewRouter(db *gorm.DB, exportsDir string, maxGenerationTarget int) *gin.Eng
 		apiGroup.GET("/projects/:id/generation-tasks/latest", s.latestGenerationTask)
 		apiGroup.GET("/generation-tasks/:id", s.getGenerationTask)
 		apiGroup.POST("/generation-tasks/:id/retry", s.retryGenerationTask)
+		apiGroup.POST("/projects/:id/generation-tasks/:taskId/cancel", s.cancelGenerationTask)
 
 		apiGroup.GET("/settings/ai", s.getAISettings)
 		apiGroup.PUT("/settings/ai", s.updateAISettings)

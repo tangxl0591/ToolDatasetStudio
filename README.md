@@ -205,7 +205,8 @@ journalctl -u tool-dataset-studio -f
   标签不被 AI 改动；支持标准/口语/简短/边界/易混淆意图/缺参数（澄清）/
   不支持请求（拒绝）七种类型，按语言分批请求（每批一种语言）、有界并发、
   生成后语言校验（明显不符丢弃并在任务摘要报告）、进度轮询、失败保留
-  已成功样本并可按原配置重试，详见下节
+  已成功样本并可按原配置重试；生成中可点「停止生成」随时停掉
+  （不再发新批、在飞请求中断、已生成样本保留，任务标记「已停止」），详见下节
 - 数据集导出（提前版）：审核通过样本按比例+固定种子划分，
   导出 zip 包（tools.json + train/validation/test.jsonl + metadata.json），
   格式可选 OpenAI / FunctionGemma，详见下节
@@ -293,6 +294,7 @@ Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式
 | POST | `/projects/{id}/ai-generation-tasks` | 创建 AI 生成任务（异步执行，前端轮询进度） |
 | GET | `/generation-tasks/{id}` | 查询生成任务状态与计数 |
 | POST | `/generation-tasks/{id}/retry` | 按原配置重试 AI 生成任务 |
+| POST | `/projects/{id}/generation-tasks/{taskId}/cancel` | 停止运行中的 AI 生成（已生成样本保留，终态 `cancelled`；重复取消幂等） |
 | GET/PUT | `/settings/ai` | 读取（Key 掩码）/ 保存 AI 服务设置 |
 | POST | `/settings/ai/test` | 测试 AI 连接（最小请求，返回成功与否与中文提示） |
 | GET | `/projects/{id}/samples` | 样本列表（`tool_id/status/language/source/sample_type/keyword/conflict` 筛选、分页） |

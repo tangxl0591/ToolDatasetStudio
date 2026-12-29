@@ -242,6 +242,15 @@
         </template>
       </el-alert>
       <div class="actions">
+        <el-button
+          v-if="task.config.source === 'ai' && task.status === 'running'"
+          type="danger"
+          plain
+          :loading="cancelling"
+          @click="cancelAI"
+        >
+          停止生成
+        </el-button>
         <el-button type="primary" @click="goReview">去审核生成的样本</el-button>
         <el-button @click="goSamples">在样本管理中查看</el-button>
         <el-button
@@ -259,7 +268,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   api,
   ApiError,
@@ -330,6 +339,7 @@ const aiTotalTarget = computed(() =>
     : aiTargetCount.value,
 )
 const aiRunning = ref(false)
+const cancelling = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const hasRejectTool = computed(() => tools.value.some((t) => t.name === 'reject_request'))
@@ -392,6 +402,8 @@ const taskStatusLabel = computed(() => {
       return '部分完成'
     case 'failed':
       return '失败'
+    case 'cancelled':
+      return '已停止'
     case 'running':
       return '生成中'
     default:
@@ -403,6 +415,8 @@ const taskTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
     case 'completed':
       return 'success'
     case 'partial':
+      return 'warning'
+    case 'cancelled':
       return 'warning'
     case 'failed':
       return 'danger'
@@ -537,6 +551,8 @@ function reportTaskResult() {
     ElMessage.warning(`部分完成：实际生成 ${task.value.success_count} 条，请查看任务说明`)
   } else if (task.value.status === 'failed') {
     ElMessage.error('生成失败，请查看任务说明')
+  } else if (task.value.status === 'cancelled') {
+    ElMessage.warning(`生成已停止，已保留 ${task.value.success_count} 条样本`)
   }
 }
 
@@ -640,6 +656,36 @@ async function generateAI() {
   } catch (e) {
     aiRunning.value = false
     error.value = e instanceof ApiError ? e.displayText() : 'AI 生成失败'
+  }
+}
+
+async function cancelAI() {
+  if (!task.value || task.value.status !== 'running') return
+  try {
+    await ElMessageBox.confirm(
+      '停止后不再生成新样本，正在请求的这一批会中断，已生成的样本会保留。确定停止吗？',
+      '停止生成',
+      { type: 'warning', confirmButtonText: '停止生成', cancelButtonText: '继续生成' },
+    )
+  } catch {
+    return
+  }
+  cancelling.value = true
+  try {
+    task.value = await api.cancelGenerationTask(task.value.project_id, task.value.id)
+    if (task.value.status === 'running') {
+      // 后端收尾中，继续轮询到终态（已停止）后按钮自动消失。
+      ElMessage.info('已发送停止请求，正在收尾…')
+      startPolling(task.value.id)
+    } else {
+      aiRunning.value = false
+      reportTaskResult()
+      await loadTools(true)
+    }
+  } catch (e) {
+    error.value = e instanceof ApiError ? e.displayText() : '停止生成失败'
+  } finally {
+    cancelling.value = false
   }
 }
 

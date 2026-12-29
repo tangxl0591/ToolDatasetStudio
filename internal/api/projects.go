@@ -1,12 +1,14 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -24,6 +26,10 @@ type Server struct {
 	// maxGenerationTarget 是单次生成总目标上限（config.yaml 的
 	// generation.max_target，<=0 时回退默认 20000）。
 	maxGenerationTarget int
+	// taskCancels 是运行中 AI 生成任务的取消注册表（taskID → cancel），
+	// 供「停止生成」接口取消后台 goroutine；任务结束时清理。
+	taskCancelsMu sync.Mutex
+	taskCancels   map[uint]context.CancelFunc
 }
 
 // NewServer 创建 API Server。exportsDir 是数据集导出包的落盘目录，
@@ -32,7 +38,8 @@ func NewServer(db *gorm.DB, exportsDir string, maxGenerationTarget int) *Server 
 	if maxGenerationTarget <= 0 {
 		maxGenerationTarget = config.DefaultGenerationMaxTarget
 	}
-	return &Server{db: db, exportsDir: exportsDir, maxGenerationTarget: maxGenerationTarget}
+	return &Server{db: db, exportsDir: exportsDir, maxGenerationTarget: maxGenerationTarget,
+		taskCancels: map[uint]context.CancelFunc{}}
 }
 
 // generationLimits 返回生成页需要的上限配置（前端不再写死）。
