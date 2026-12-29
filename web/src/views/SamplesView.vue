@@ -61,6 +61,15 @@
           <el-button size="small" :disabled="selected.length === 0" @click="batch('revalidate')">
             批量重校验
           </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="selected.length === 0"
+            @click="batchDelete"
+          >
+            批量删除（{{ selected.length }}）
+          </el-button>
         </div>
         <SampleTable
           :samples="samples"
@@ -263,6 +272,37 @@ async function batch(action: 'approve' | 'reject' | 'revalidate') {
     await loadSamples()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '批量操作失败')
+  }
+}
+
+async function batchDelete() {
+  if (!projectId.value || selected.value.length === 0) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除选中的 ${selected.value.length} 条样本吗？此操作不可恢复。`,
+      '批量删除',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const result = await api.batchDeleteSamples(
+      projectId.value,
+      selected.value.map((s) => s.id),
+    )
+    const failed = result.results.filter((r) => !r.success)
+    if (failed.length === 0) {
+      ElMessage.success(`已删除 ${result.success_count} 条样本`)
+    } else {
+      ElMessage.warning(
+        `删除成功 ${result.success_count} 条，失败 ${result.failed_count} 条：` +
+          failed.map((r) => `#${r.id} ${r.error}`).join('；'),
+      )
+    }
+    await loadSamples()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.displayText() : '批量删除失败')
   }
 }
 </script>

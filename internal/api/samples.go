@@ -811,6 +811,87 @@ func (s *Server) batchReview(c *gin.Context) {
 	})
 }
 
+type batchDeleteInput struct {
+	IDs []uint `json:"ids"`
+}
+
+type batchDeleteResult struct {
+	ID      uint   `json:"id"`
+	Success bool   `json:"success"`
+	Error   string `json:"error,omitempty"`
+}
+
+// batchDeleteSamples 批量删除项目内样本，逐条返回结果；
+// 不属于该项目的 id 不删除并报失败，与批量审核的返回结构一致。
+func (s *Server) batchDeleteSamples(c *gin.Context) {
+	projectID, valid := parseID(c, "id")
+	if !valid {
+		return
+	}
+	if _, found := s.findProject(c, projectID); !found {
+		return
+	}
+	var in batchDeleteInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, "请求体不是合法 JSON", nil)
+		return
+	}
+	if len(in.IDs) == 0 {
+		fail(c, http.StatusBadRequest, CodeBadRequest, "ids 不能为空", nil)
+		return
+	}
+	if len(in.IDs) > 500 {
+		fail(c, http.StatusBadRequest, CodeBadRequest, "单次批量删除不能超过 500 条", nil)
+		return
+	}
+	// 去重并保持顺序，避免同一 id 第二次被报不存在。
+	seen := make(map[uint]bool, len(in.IDs))
+	ids := make([]uint, 0, len(in.IDs))
+	for _, id := range in.IDs {
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	results := make([]batchDeleteResult, 0, len(ids))
+	deletable := make([]uint, 0, len(ids))
+	for _, id := range ids {
+		res := batchDeleteResult{ID: id}
+		var count int64
+		err := s.db.Model(&model.Sample{}).
+			Where("id = ? AND project_id = ?", id, projectID).Count(&count).Error
+		switch {
+		case err != nil:
+			res.Error = "读取样本失败"
+		case count == 0:
+			res.Error = "样本不存在或不属于该项目"
+		default:
+			res.Success = true
+			deletable = append(deletable, id)
+		}
+		results = append(results, res)
+	}
+	if len(deletable) > 0 {
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("id IN ? AND project_id = ?", deletable, projectID).
+				Delete(&model.Sample{}).Error; err != nil {
+				return err
+			}
+			return refreshSampleFlags(tx, projectID)
+		})
+		if err != nil {
+			failInternal(c, err)
+			return
+		}
+	}
+	successCount := len(deletable)
+	ok(c, http.StatusOK, gin.H{
+		"total": len(ids), "success_count": successCount,
+		"failed_count": len(ids) - successCount, "results": results,
+	})
+}
+
 // ---- 模板生成任务 ----
 
 type generationInput struct {

@@ -235,6 +235,13 @@ export interface BatchReviewResult {
   results: { id: number; success: boolean; status?: string; error?: string }[]
 }
 
+export interface BatchDeleteResult {
+  total: number
+  success_count: number
+  failed_count: number
+  results: { id: number; success: boolean; error?: string }[]
+}
+
 export type ExportFormat = 'openai' | 'functiongemma'
 
 export interface ExcludedCounts {
@@ -380,6 +387,8 @@ export const api = {
   validateSample: (id: number) => request<Sample>('POST', `/api/v1/samples/${id}/validate`),
   batchReview: (projectId: number, ids: number[], action: 'approve' | 'reject' | 'revalidate') =>
     request<BatchReviewResult>('POST', `/api/v1/projects/${projectId}/samples/batch-review`, { ids, action }),
+  batchDeleteSamples: (projectId: number, ids: number[]) =>
+    request<BatchDeleteResult>('POST', `/api/v1/projects/${projectId}/samples/batch-delete`, { ids }),
 
   previewExport: (projectId: number, format: ExportFormat) =>
     request<ExportPreview>('GET', `/api/v1/projects/${projectId}/exports/preview?format=${format}`),
