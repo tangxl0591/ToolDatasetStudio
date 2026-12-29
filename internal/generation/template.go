@@ -32,6 +32,7 @@ type Candidate struct {
 type Request struct {
 	Tools           []model.Tool
 	Languages       []string
+	LanguageWeights map[string]int
 	SampleTypes     []string
 	CustomTemplates []string
 	// ExistingTextHashes 是库中已有样本的「规范化用户文本 → 样本哈希集合」，
@@ -146,6 +147,7 @@ func Generate(req Request) Result {
 			break
 		}
 	}
+	unique = orderByLanguageWeights(unique, req.Languages, req.LanguageWeights)
 	return Result{
 		Candidates: unique, Capacity: len(unique),
 		TemplateErrors: templateErrors, SkippedConflicts: skippedConflicts,
@@ -166,6 +168,91 @@ func roundRobin(buckets map[string][]Candidate, keys []string) []Candidate {
 			return out
 		}
 	}
+}
+
+// orderByLanguageWeights 按语言权重重排候选池：语言内部保持原轮转顺序，
+// 任意前缀的语言占比都接近权重比例（默认中文:英文:中英混合=4:4:2），
+// 调用方截取目标数量即得对应比例；某语言候选耗尽后由其他语言补齐。
+func orderByLanguageWeights(candidates []Candidate, languages []string, weights map[string]int) []Candidate {
+	if len(candidates) == 0 {
+		return candidates
+	}
+	_, resolved, err := ResolveLanguageWeights(languages, weights)
+	if err != nil {
+		resolved = map[string]int{}
+	}
+	queues := map[string][]Candidate{}
+	var present []string
+	for _, c := range candidates {
+		if _, ok := queues[c.Language]; !ok {
+			present = append(present, c.Language)
+		}
+		queues[c.Language] = append(queues[c.Language], c)
+	}
+	if len(present) <= 1 {
+		return candidates
+	}
+	weightOf := func(lang string) int {
+		if w, ok := resolved[lang]; ok {
+			return w
+		}
+		// 自定义模板自动判定的语言未在选择内时按默认权重参与。
+		if w, ok := DefaultLanguageWeights[lang]; ok {
+			return w
+		}
+		return 1
+	}
+	// 固定语言顺序保证可复现：zh/en/mixed 在前，其余按出现顺序。
+	sort.SliceStable(present, func(i, j int) bool {
+		oi, oj := 3, 3
+		for idx, lang := range languageOrder {
+			if present[i] == lang {
+				oi = idx
+			}
+			if present[j] == lang {
+				oj = idx
+			}
+		}
+		return oi < oj
+	})
+	totalWeight := 0
+	for _, lang := range present {
+		totalWeight += weightOf(lang)
+	}
+	if totalWeight == 0 {
+		return candidates
+	}
+	emitted := map[string]int{}
+	cursor := map[string]int{}
+	out := make([]Candidate, 0, len(candidates))
+	for len(out) < len(candidates) {
+		best := ""
+		bestDeficit := math.Inf(-1)
+		for _, lang := range present {
+			if cursor[lang] >= len(queues[lang]) || weightOf(lang) == 0 {
+				continue
+			}
+			deficit := float64(weightOf(lang))/float64(totalWeight)*float64(len(out)+1) - float64(emitted[lang])
+			if deficit > bestDeficit {
+				bestDeficit = deficit
+				best = lang
+			}
+		}
+		if best == "" {
+			// 剩余候选语言权重全为 0：排到最后，容量不足时才会被取到。
+			for _, lang := range present {
+				for cursor[lang] < len(queues[lang]) {
+					out = append(out, queues[lang][cursor[lang]])
+					cursor[lang]++
+				}
+			}
+			break
+		}
+		out = append(out, queues[best][cursor[best]])
+		cursor[best]++
+		emitted[best]++
+	}
+	return out
 }
 
 // ---- Tool 参数解析与取值域 ----

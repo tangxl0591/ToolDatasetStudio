@@ -59,10 +59,16 @@ var aiScenes = []string{
 	"新员工第一次使用设备", "夜班值守时", "客户现场演示时", "设备充电时",
 }
 
-// PlanAIItems 按类型×语言×Tool 均衡轮转规划 target 条生成项。
+// PlanAIItems 按默认语言比例（中文:英文:中英混合=4:4:2 中对应权重）规划。
+func PlanAIItems(selected, all []model.Tool, languages, sampleTypes []string, target int) ([]AIItem, []string) {
+	return PlanAIItemsWithWeights(selected, all, languages, nil, sampleTypes, target)
+}
+
+// PlanAIItemsWithWeights 按语言权重分配 target（最大余数法），
+// 每种语言内部再按类型×Tool 轮转，保证语言比例准确、类型/Tool 覆盖均衡。
 // selected 是用户选中的 Tool；all 是项目全部 Tool（找 control Tool 与易混淆配对）。
 // 返回计划项与说明（如 control Tool 缺失、选中项被排除的原因）。
-func PlanAIItems(selected, all []model.Tool, languages, sampleTypes []string, target int) ([]AIItem, []string) {
+func PlanAIItemsWithWeights(selected, all []model.Tool, languages []string, weights map[string]int, sampleTypes []string, target int) ([]AIItem, []string) {
 	var notes []string
 	byName := map[string]*model.Tool{}
 	for i := range all {
@@ -160,73 +166,83 @@ func PlanAIItems(selected, all []model.Tool, languages, sampleTypes []string, ta
 		return out
 	}
 
-	// 按类型轮转取桶：先保证每种类型/语言都轮到，再覆盖更多 Tool。
+	// 按语言配额规划：每种语言分到多少条由权重决定（4:4:2），
+	// 语言内部按类型轮转取桶，先保证每种类型都轮到，再覆盖更多 Tool。
 	// 若直接按桶键排序取前 N 条，排在前面的类型（如 boundary）会占满，
 	// 目标数小于桶总数时其他类型一条都生成不到。
-	keysByType := map[string][]string{}
+	keysByTypeLang := map[string][]string{}
 	for _, key := range keys {
-		t := buckets[key].sampleType
-		keysByType[t] = append(keysByType[t], key)
+		b := buckets[key]
+		k := b.sampleType + "|" + b.language
+		keysByTypeLang[k] = append(keysByTypeLang[k], key)
 	}
-	var typeOrder []string
-	for _, t := range sampleTypes {
-		if len(keysByType[t]) > 0 {
-			typeOrder = append(typeOrder, t)
-		}
-	}
-	typeCursor := map[string]int{}
+	quotas := AllocateLanguageCounts(languages, weights, target)
 
 	items := make([]AIItem, 0, target)
 	perBucketCount := map[string]int{}
-	for len(items) < target {
-		progressed := false
-		for _, sampleType := range typeOrder {
-			if len(items) >= target {
+	typeCursor := map[string]int{}
+	for _, lang := range languages {
+		var typeOrder []string
+		for _, t := range sampleTypes {
+			if len(keysByTypeLang[t+"|"+lang]) > 0 {
+				typeOrder = append(typeOrder, t)
+			}
+		}
+		if len(typeOrder) == 0 {
+			continue
+		}
+		for n := 0; n < quotas[lang]; {
+			progressed := false
+			for _, sampleType := range typeOrder {
+				if n >= quotas[lang] {
+					break
+				}
+				typeKeys := keysByTypeLang[sampleType+"|"+lang]
+				cursorKey := sampleType + "|" + lang
+				key := typeKeys[typeCursor[cursorKey]%len(typeKeys)]
+				typeCursor[cursorKey]++
+				b := buckets[key]
+				count := perBucketCount[key]
+				perBucketCount[key]++
+				item := AIItem{
+					ID:         len(items) + 1,
+					Language:   b.language,
+					SampleType: b.sampleType,
+					Scene:      aiScenes[(len(items)*5+3)%len(aiScenes)],
+					Variation:  count,
+				}
+				switch b.sampleType {
+				case AITypeRejection:
+					item.Tool = rejectTool
+					item.Arguments = map[string]any{
+						"reason":  pickEnumValue(rejectTool, "reason", "unsupported"),
+						"message": "", // 由 AI reply 或系统兜底填充
+					}
+				case AITypeClarification:
+					item.Tool = clarifyTool
+					item.IntentTool = b.tool
+					reason := "missing"
+					if len(RequiredParamNames(b.tool)) == 0 {
+						reason = "ambiguous"
+					}
+					item.Arguments = map[string]any{
+						"reason":  pickEnumValue(clarifyTool, "reason", reason),
+						"message": "",
+					}
+				default:
+					item.Tool = b.tool
+					item.Arguments = nextArgs(b.tool, b.sampleType == AITypeBoundary)
+					if b.sampleType == AITypeConfusing {
+						item.ConfuseWith = similarTool(b.tool, all)
+					}
+				}
+				items = append(items, item)
+				n++
+				progressed = true
+			}
+			if !progressed {
 				break
 			}
-			typeKeys := keysByType[sampleType]
-			key := typeKeys[typeCursor[sampleType]%len(typeKeys)]
-			typeCursor[sampleType]++
-			b := buckets[key]
-			n := perBucketCount[key]
-			perBucketCount[key]++
-			item := AIItem{
-				ID:         len(items) + 1,
-				Language:   b.language,
-				SampleType: b.sampleType,
-				Scene:      aiScenes[(len(items)*5+3)%len(aiScenes)],
-				Variation:  n,
-			}
-			switch b.sampleType {
-			case AITypeRejection:
-				item.Tool = rejectTool
-				item.Arguments = map[string]any{
-					"reason":  pickEnumValue(rejectTool, "reason", "unsupported"),
-					"message": "", // 由 AI reply 或系统兜底填充
-				}
-			case AITypeClarification:
-				item.Tool = clarifyTool
-				item.IntentTool = b.tool
-				reason := "missing"
-				if len(RequiredParamNames(b.tool)) == 0 {
-					reason = "ambiguous"
-				}
-				item.Arguments = map[string]any{
-					"reason":  pickEnumValue(clarifyTool, "reason", reason),
-					"message": "",
-				}
-			default:
-				item.Tool = b.tool
-				item.Arguments = nextArgs(b.tool, b.sampleType == AITypeBoundary)
-				if b.sampleType == AITypeConfusing {
-					item.ConfuseWith = similarTool(b.tool, all)
-				}
-			}
-			items = append(items, item)
-			progressed = true
-		}
-		if !progressed {
-			break
 		}
 	}
 	return items, notes
@@ -306,7 +322,27 @@ var aiLanguageInstructions = map[string]string{
 // BuildAIPrompt 组装一批生成项的 system/user 消息。
 // 每项带编号，AI 须按编号返回 JSON 数组。
 func BuildAIPrompt(items []AIItem) (system string, user string) {
-	system = strings.Join([]string{
+	// 一批只含一种语言时在 system 里强调整批语言，模型更守规矩。
+	batchLanguage := ""
+	if len(items) > 0 {
+		batchLanguage = items[0].Language
+		for _, item := range items[1:] {
+			if item.Language != batchLanguage {
+				batchLanguage = ""
+				break
+			}
+		}
+	}
+	languageRule := ""
+	switch batchLanguage {
+	case "zh":
+		languageRule = "7. 本批全部用简体中文写，禁止整句英文（Wi-Fi、包名、SSID 等参数值与技术词除外）。"
+	case "en":
+		languageRule = "7. 本批全部用英文写（Write every text in English），禁止中文（参数值本身除外）。"
+	case "mixed":
+		languageRule = "7. 本批全部用中英混合写：中文为主，每条都要夹杂英文技术词（如 Wi-Fi、app、package 名）。"
+	}
+	systemLines := []string{
 		"你是训练数据生成助手，为一个手持设备（PDA）语音/文本助手生成用户说法样本。",
 		"系统已经决定每条样本的目标功能与参数值，你只负责写用户会说的话，不要改变功能与参数。",
 		"严格要求：",
@@ -316,7 +352,11 @@ func BuildAIPrompt(items []AIItem) (system string, user string) {
 		"4. 给定的参数值要自然地体现在说法里，不要编造额外参数，不要使用真实密码/密钥（给定值都是虚构的，照用即可）。",
 		"5. 每条说法尽量彼此不同，避免重复句式；参考给出的场景提示变换语境，但不要把场景词生硬塞进句子。",
 		"6. reply 仅在条目要求时填写（助手回复一句话），否则填空字符串。",
-	}, "\n")
+	}
+	if languageRule != "" {
+		systemLines = append(systemLines, languageRule)
+	}
+	system = strings.Join(systemLines, "\n")
 
 	type promptItem struct {
 		ID          int               `json:"id"`

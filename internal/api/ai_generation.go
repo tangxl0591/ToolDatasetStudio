@@ -26,10 +26,11 @@ import (
 const aiBatchSize = 10
 
 type aiGenerationInput struct {
-	ToolIDs     []uint   `json:"tool_ids"`
-	Languages   []string `json:"languages"`
-	SampleTypes []string `json:"sample_types"`
-	TargetCount int      `json:"target_count"`
+	ToolIDs         []uint         `json:"tool_ids"`
+	Languages       []string       `json:"languages"`
+	LanguageWeights map[string]int `json:"language_weights"`
+	SampleTypes     []string       `json:"sample_types"`
+	TargetCount     int            `json:"target_count"`
 }
 
 func (s *Server) createAIGenerationTask(c *gin.Context) {
@@ -70,11 +71,12 @@ func (s *Server) retryGenerationTask(c *gin.Context) {
 		return
 	}
 	var config struct {
-		Source      string   `json:"source"`
-		ToolIDs     []uint   `json:"tool_ids"`
-		Languages   []string `json:"languages"`
-		SampleTypes []string `json:"sample_types"`
-		TargetCount int      `json:"target_count"`
+		Source          string         `json:"source"`
+		ToolIDs         []uint         `json:"tool_ids"`
+		Languages       []string       `json:"languages"`
+		LanguageWeights map[string]int `json:"language_weights"`
+		SampleTypes     []string       `json:"sample_types"`
+		TargetCount     int            `json:"target_count"`
 	}
 	if err := json.Unmarshal([]byte(task.ConfigJSON), &config); err != nil || config.Source != "ai" {
 		fail(c, http.StatusBadRequest, CodeBadRequest, "只有 AI 生成任务支持重试，模板任务请在数据生成页重新发起", nil)
@@ -82,7 +84,8 @@ func (s *Server) retryGenerationTask(c *gin.Context) {
 	}
 	newTask, errMsg := s.startAIGeneration(task.ProjectID, aiGenerationInput{
 		ToolIDs: config.ToolIDs, Languages: config.Languages,
-		SampleTypes: config.SampleTypes, TargetCount: config.TargetCount,
+		LanguageWeights: config.LanguageWeights,
+		SampleTypes:     config.SampleTypes, TargetCount: config.TargetCount,
 	})
 	if errMsg != "" {
 		fail(c, http.StatusBadRequest, CodeBadRequest, errMsg, nil)
@@ -97,10 +100,9 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 	if len(languages) == 0 {
 		languages = []string{"zh"}
 	}
-	for _, lang := range languages {
-		if !validLanguages[lang] {
-			return nil, "language 必须是 zh、en 或 mixed: " + lang
-		}
+	languages, languageWeights, err := generation.ResolveLanguageWeights(languages, in.LanguageWeights)
+	if err != nil {
+		return nil, err.Error()
 	}
 	sampleTypes := in.SampleTypes
 	if len(sampleTypes) == 0 {
@@ -169,7 +171,8 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 
 	config := map[string]any{
 		"source": "ai", "tool_ids": in.ToolIDs, "languages": languages,
-		"sample_types": sampleTypes, "target_count": in.TargetCount,
+		"language_weights": languageWeights,
+		"sample_types":     sampleTypes, "target_count": in.TargetCount,
 		"provider": settings.Provider, "model": settings.Model,
 	}
 	configJSON, _ := validation.MarshalJSONValue(config)
@@ -182,16 +185,18 @@ func (s *Server) startAIGeneration(projectID uint, in aiGenerationInput) (*model
 		return nil, "创建生成任务失败，请稍后重试"
 	}
 
-	go s.runAIGeneration(task.ID, projectID, selected, allTools, languages, sampleTypes, in.TargetCount, settings)
+	go s.runAIGeneration(task.ID, projectID, selected, allTools, languages, languageWeights, sampleTypes, in.TargetCount, settings)
 	return &task, ""
 }
 
 func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []model.Tool,
-	languages, sampleTypes []string, target int, settings ai.Settings) {
+	languages []string, languageWeights map[string]int, sampleTypes []string, target int, settings ai.Settings) {
 
 	// 多规划约 10% 候选补偿重复/失败，成功达到目标后不再发起新批次。
 	planTarget := target + max(5, target/10)
-	items, notes := generation.PlanAIItems(selected, allTools, languages, sampleTypes, planTarget)
+	items, notes := generation.PlanAIItemsWithWeights(selected, allTools, languages, languageWeights, sampleTypes, planTarget)
+	// 每种语言的成功配额按权重分配，超额候选不入库，保证最终比例。
+	languageQuotas := generation.AllocateLanguageCounts(languages, languageWeights, target)
 
 	// 已有样本哈希与文本映射，用于去重与冲突预检。
 	existing := map[string]bool{}
@@ -209,6 +214,8 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 
 	var mu sync.Mutex
 	success, failed, skipped := 0, 0, 0
+	successByLanguage := map[string]int{}
+	languageRejected := 0
 	var summaryLines []string
 	addNote := func(line string) {
 		mu.Lock()
@@ -238,6 +245,19 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 
 	// insertResult 把一条 AI 说法组装成样本并落库，返回是否计入成功。
 	insertResult := func(item generation.AIItem, result generation.AIResult) {
+		// 生成后语言校验：明显不符（如英文冒充中文）丢弃计失败，不入库。
+		if !generation.MatchesLanguage(result.Text, item.Language, item.Arguments) {
+			mu.Lock()
+			failed++
+			languageRejected++
+			if languageRejected <= 3 && len(summaryLines) < 20 {
+				summaryLines = append(summaryLines, fmt.Sprintf(
+					"语言不符丢弃（应为%s）：%q", generation.LanguageLabel(item.Language),
+					truncateRunes(result.Text, 60)))
+			}
+			mu.Unlock()
+			return
+		}
 		args := make(map[string]any, len(item.Arguments))
 		for k, v := range item.Arguments {
 			args[k] = v
@@ -260,7 +280,7 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 
 		mu.Lock()
 		defer mu.Unlock()
-		if success >= target {
+		if success >= target || successByLanguage[item.Language] >= languageQuotas[item.Language] {
 			return
 		}
 		if existing[sample.NormalizedHash] {
@@ -302,10 +322,11 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 		}
 		existingTextHashes[sample.NormalizedText][sample.NormalizedHash] = true
 		success++
+		successByLanguage[item.Language]++
 	}
 
 	client := ai.NewClient(settings)
-	batches := chunkAIItems(items, aiBatchSize)
+	batches := generation.GroupAIItemsByLanguage(items, aiBatchSize)
 	sem := make(chan struct{}, settings.Concurrency)
 	var wg sync.WaitGroup
 	for _, batch := range batches {
@@ -350,8 +371,12 @@ func (s *Server) runAIGeneration(taskID, projectID uint, selected, allTools []mo
 
 	mu.Lock()
 	suc, fai, ski := success, failed, skipped
+	langRej := languageRejected
 	lines := append([]string(nil), summaryLines...)
 	mu.Unlock()
+	if langRej > 0 {
+		lines = append(lines, fmt.Sprintf("语言校验共丢弃 %d 条说法（与目标语言明显不符，已计入失败）", langRej))
+	}
 	status := "completed"
 	switch {
 	case suc >= target:
@@ -423,15 +448,6 @@ func (s *Server) callAIBatchOnce(client *ai.Client, settings ai.Settings, batch 
 		return nil, err
 	}
 	return generation.ParseAIResults(content)
-}
-
-func chunkAIItems(items []generation.AIItem, size int) [][]generation.AIItem {
-	var batches [][]generation.AIItem
-	for i := 0; i < len(items); i += size {
-		end := min(i+size, len(items))
-		batches = append(batches, items[i:end])
-	}
-	return batches
 }
 
 func truncateRunes(s string, max int) string {

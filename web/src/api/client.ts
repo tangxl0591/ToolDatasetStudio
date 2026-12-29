@@ -165,6 +165,7 @@ export interface GenerationTask {
     source?: string
     tool_ids?: number[]
     languages?: string[]
+    language_weights?: Record<string, number>
     sample_types?: string[]
     target_count?: number
     custom_templates?: string[]
@@ -185,6 +186,7 @@ export interface GenerationTask {
 export interface GenerationInput {
   tool_ids: number[]
   languages: string[]
+  language_weights: Record<string, number>
   sample_types: string[]
   target_count: number
   custom_templates: string[]
@@ -193,6 +195,7 @@ export interface GenerationInput {
 export interface AIGenerationInput {
   tool_ids: number[]
   languages: string[]
+  language_weights: Record<string, number>
   sample_types: string[]
   target_count: number
 }

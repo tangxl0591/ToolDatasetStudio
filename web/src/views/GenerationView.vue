@@ -48,12 +48,23 @@
               该项目暂无 Tool，请先到 Tools 页新建或导入；负样本可不选 Tool 直接生成。
             </div>
           </el-form-item>
-          <el-form-item label="语言">
-            <el-checkbox-group v-model="languages">
-              <el-checkbox value="zh">中文</el-checkbox>
-              <el-checkbox value="en">英文</el-checkbox>
-              <el-checkbox value="mixed">中英混合</el-checkbox>
-            </el-checkbox-group>
+          <el-form-item label="语言比例">
+            <div class="language-weights">
+              <span v-for="lang in languageOptions" :key="lang.value" class="language-weight">
+                <el-checkbox-group v-model="languages">
+                  <el-checkbox :value="lang.value">{{ lang.label }}</el-checkbox>
+                </el-checkbox-group>
+                <el-input-number
+                  v-model="languageWeights[lang.value]"
+                  :min="0"
+                  :max="100"
+                  :disabled="!languages.includes(lang.value)"
+                  controls-position="right"
+                  class="weight-input"
+                />
+              </span>
+              <span class="hint">按此比例生成，默认中文:英文:中英混合 = 4:4:2</span>
+            </div>
           </el-form-item>
         </el-form>
       </el-card>
@@ -230,6 +241,12 @@ const projectsLoaded = ref(false)
 const tools = ref<Tool[]>([])
 const selectedToolIds = ref<number[]>([])
 const languages = ref<string[]>(['zh'])
+const languageOptions = [
+  { value: 'zh', label: '中文' },
+  { value: 'en', label: '英文' },
+  { value: 'mixed', label: '中英混合' },
+]
+const languageWeights = ref<Record<string, number>>({ zh: 4, en: 4, mixed: 2 })
 const sampleTypes = ref<string[]>(['standard'])
 const targetCount = ref(50)
 const customTemplatesText = ref('')
@@ -401,6 +418,7 @@ async function generate() {
     task.value = await api.createGenerationTask(projectId.value, {
       tool_ids: selectedToolIds.value,
       languages: languages.value,
+      language_weights: languageWeights.value,
       sample_types: sampleTypes.value,
       target_count: targetCount.value,
       custom_templates: customTemplatesText.value
@@ -462,6 +480,7 @@ async function generateAI() {
     task.value = await api.createAIGenerationTask(projectId.value, {
       tool_ids: selectedToolIds.value,
       languages: languages.value,
+      language_weights: languageWeights.value,
       sample_types: aiSampleTypes.value,
       target_count: aiTargetCount.value,
     })
@@ -546,6 +565,20 @@ onBeforeUnmount(stopPolling)
 .tool-select {
   flex: 1;
   min-width: 0;
+}
+.language-weights {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.language-weight {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.weight-input {
+  width: 86px;
 }
 .tool-count {
   color: #909399;

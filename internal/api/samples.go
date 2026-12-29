@@ -895,15 +895,16 @@ func (s *Server) batchDeleteSamples(c *gin.Context) {
 // ---- 模板生成任务 ----
 
 type generationInput struct {
-	ToolIDs         []uint   `json:"tool_ids"`
-	Language        string   `json:"language"`
-	Languages       []string `json:"languages"`
-	SampleType      string   `json:"sample_type"`
-	SampleTypes     []string `json:"sample_types"`
-	TargetCount     int      `json:"target_count"`
-	Count           int      `json:"count"`
-	CustomTemplates []string `json:"custom_templates"`
-	CustomTemplate  string   `json:"custom_template"` // 多行文本形式
+	ToolIDs         []uint         `json:"tool_ids"`
+	Language        string         `json:"language"`
+	Languages       []string       `json:"languages"`
+	LanguageWeights map[string]int `json:"language_weights"`
+	SampleType      string         `json:"sample_type"`
+	SampleTypes     []string       `json:"sample_types"`
+	TargetCount     int            `json:"target_count"`
+	Count           int            `json:"count"`
+	CustomTemplates []string       `json:"custom_templates"`
+	CustomTemplate  string         `json:"custom_template"` // 多行文本形式
 }
 
 var templateSampleTypes = map[string]bool{
@@ -931,11 +932,10 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 	if len(languages) == 0 {
 		languages = []string{"zh"}
 	}
-	for _, lang := range languages {
-		if !validLanguages[lang] {
-			fail(c, http.StatusBadRequest, CodeBadRequest, "language 必须是 zh、en 或 mixed: "+lang, nil)
-			return
-		}
+	languages, languageWeights, err := generation.ResolveLanguageWeights(languages, in.LanguageWeights)
+	if err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
+		return
 	}
 	sampleTypes := in.SampleTypes
 	if len(sampleTypes) == 0 && in.SampleType != "" {
@@ -995,7 +995,8 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 
 	config := map[string]any{
 		"source": "template", "tool_ids": in.ToolIDs,
-		"languages": languages, "sample_types": sampleTypes,
+		"languages": languages, "language_weights": languageWeights,
+		"sample_types": sampleTypes,
 		"target_count": target, "custom_templates": customTemplates,
 	}
 	configJSON, _ := validation.MarshalJSONValue(config)
@@ -1032,7 +1033,8 @@ func (s *Server) createGenerationTask(c *gin.Context) {
 	}
 
 	result := generation.Generate(generation.Request{
-		Tools: tools, Languages: languages, SampleTypes: sampleTypes,
+		Tools: tools, Languages: languages, LanguageWeights: languageWeights,
+		SampleTypes:     sampleTypes,
 		CustomTemplates: customTemplates, ExistingTextHashes: existingTextHashes,
 	})
 
