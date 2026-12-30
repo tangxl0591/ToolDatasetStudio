@@ -60,6 +60,7 @@ func NewRouter(db *gorm.DB, exportsDir string, maxGenerationTarget int) *gin.Eng
 		apiGroup.GET("/projects/:id/samples", s.listSamples)
 		apiGroup.POST("/projects/:id/samples", s.createSample)
 		apiGroup.POST("/projects/:id/samples/batch-review", s.batchReview)
+		apiGroup.POST("/projects/:id/samples/batch-review-all", s.batchReviewAll)
 		apiGroup.POST("/projects/:id/samples/batch-delete", s.batchDeleteSamples)
 		apiGroup.PUT("/samples/:id", s.updateSample)
 		apiGroup.DELETE("/samples/:id", s.deleteSample)

@@ -275,6 +275,15 @@ export interface BatchReviewResult {
   results: { id: number; success: boolean; status?: string; error?: string }[]
 }
 
+export interface BatchReviewAllResult {
+  action: string
+  total: number
+  success_count: number
+  skipped_count: number
+  failed_count: number
+  skipped_reasons: { conflict: number; validation_failed: number }
+}
+
 export interface BatchDeleteResult {
   total: number
   success_count: number
@@ -438,6 +447,12 @@ export const api = {
   validateSample: (id: number) => request<Sample>('POST', `/api/v1/samples/${id}/validate`),
   batchReview: (projectId: number, ids: number[], action: 'approve' | 'reject' | 'revalidate') =>
     request<BatchReviewResult>('POST', `/api/v1/projects/${projectId}/samples/batch-review`, { ids, action }),
+  /** 全部通过/全部拒绝：作用于当前筛选命中的全部样本（不限分页）。 */
+  batchReviewAll: (projectId: number, action: 'approve' | 'reject', filters: SampleFilters) =>
+    request<BatchReviewAllResult>('POST', `/api/v1/projects/${projectId}/samples/batch-review-all`, {
+      action,
+      filters,
+    }),
   batchDeleteSamples: (projectId: number, ids: number[]) =>
     request<BatchDeleteResult>('POST', `/api/v1/projects/${projectId}/samples/batch-delete`, { ids }),
 

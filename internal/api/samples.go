@@ -620,6 +620,92 @@ func (s *Server) deleteSample(c *gin.Context) {
 
 // ---- 列表 ----
 
+// sampleFilters 是样本列表与「全部通过/全部拒绝」共用的筛选条件，
+// 两处必须同口径：用户在页面上看到多少条，全部操作就作用于多少条。
+type sampleFilters struct {
+	toolID     *uint
+	toolNone   bool
+	status     string
+	language   string
+	source     string
+	sampleType string
+	keyword    string
+	conflict   bool
+}
+
+// sampleFilterInput 是前端传来的筛选 JSON，字段与列表查询参数一致；
+// tool_id 可为数字（Tool ID）或字符串 "none"（负样本、无 Tool）。
+type sampleFilterInput struct {
+	ToolID     json.RawMessage `json:"tool_id"`
+	Status     string          `json:"status"`
+	Language   string          `json:"language"`
+	Source     string          `json:"source"`
+	SampleType string          `json:"sample_type"`
+	Keyword    string          `json:"keyword"`
+	Conflict   bool            `json:"conflict"`
+}
+
+func (in sampleFilterInput) parse() (sampleFilters, error) {
+	f := sampleFilters{
+		status:     strings.TrimSpace(in.Status),
+		language:   strings.TrimSpace(in.Language),
+		source:     strings.TrimSpace(in.Source),
+		sampleType: strings.TrimSpace(in.SampleType),
+		keyword:    strings.TrimSpace(in.Keyword),
+		conflict:   in.Conflict,
+	}
+	raw := strings.TrimSpace(string(in.ToolID))
+	switch raw {
+	case "", "null", `""`:
+		// 不限 Tool
+	case `"none"`:
+		f.toolNone = true
+	default:
+		var id uint
+		if err := json.Unmarshal(in.ToolID, &id); err == nil && id > 0 {
+			f.toolID = &id
+			return f, nil
+		}
+		var text string
+		if err := json.Unmarshal(in.ToolID, &text); err == nil {
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(text), 10, 64); err == nil && parsed > 0 {
+				id := uint(parsed)
+				f.toolID = &id
+				return f, nil
+			}
+		}
+		return f, fmt.Errorf("tool_id 不合法")
+	}
+	return f, nil
+}
+
+// applySampleFilters 把筛选条件拼到样本查询上（需已 JOIN tools 以支持 keyword 搜 Tool 名）。
+func applySampleFilters(q *gorm.DB, projectID uint, f sampleFilters) *gorm.DB {
+	q = q.Where("samples.project_id = ?", projectID)
+	switch {
+	case f.toolNone:
+		q = q.Where("samples.tool_id IS NULL")
+	case f.toolID != nil:
+		q = q.Where("samples.tool_id = ?", *f.toolID)
+	}
+	for column, v := range map[string]string{
+		"samples.status": f.status, "samples.language": f.language,
+		"samples.source": f.source, "samples.sample_type": f.sampleType,
+	} {
+		if v != "" {
+			q = q.Where(column+" = ?", v)
+		}
+	}
+	if f.conflict {
+		q = q.Where("samples.is_conflict = ?", true)
+	}
+	if f.keyword != "" {
+		like := "%" + f.keyword + "%"
+		q = q.Where("samples.user_text LIKE ? OR tools.name LIKE ?", like, like)
+	}
+	return q
+}
+
 func (s *Server) listSamples(c *gin.Context) {
 	projectID, valid := parseID(c, "id")
 	if !valid {
@@ -629,34 +715,32 @@ func (s *Server) listSamples(c *gin.Context) {
 		return
 	}
 	p := parsePagination(c)
-	q := s.db.Model(&model.Sample{}).
-		Joins("LEFT JOIN tools ON tools.id = samples.tool_id").
-		Where("samples.project_id = ?", projectID)
-	if raw := strings.TrimSpace(c.Query("tool_id")); raw != "" {
-		if raw == "none" {
-			q = q.Where("samples.tool_id IS NULL")
-		} else if toolID, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			q = q.Where("samples.tool_id = ?", toolID)
-		} else {
-			fail(c, http.StatusBadRequest, CodeBadRequest, "tool_id 不合法", nil)
-			return
+	toolRaw := strings.TrimSpace(c.Query("tool_id"))
+	var toolJSON json.RawMessage
+	if toolRaw != "" {
+		toolJSON, _ = json.Marshal(toolRaw)
+		// 纯数字按 ID 数字传，与前端筛选 JSON 的数字形式保持一致。
+		if _, err := strconv.ParseUint(toolRaw, 10, 64); err == nil {
+			toolJSON = json.RawMessage(toolRaw)
 		}
 	}
-	for param, column := range map[string]string{
-		"status": "samples.status", "language": "samples.language",
-		"source": "samples.source", "sample_type": "samples.sample_type",
-	} {
-		if v := strings.TrimSpace(c.Query(param)); v != "" {
-			q = q.Where(column+" = ?", v)
-		}
+	filters, err := sampleFilterInput{
+		ToolID:     toolJSON,
+		Status:     c.Query("status"),
+		Language:   c.Query("language"),
+		Source:     c.Query("source"),
+		SampleType: c.Query("sample_type"),
+		Keyword:    c.Query("keyword"),
+		Conflict:   c.Query("conflict") == "1",
+	}.parse()
+	if err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
+		return
 	}
-	if c.Query("conflict") == "1" {
-		q = q.Where("samples.is_conflict = ?", true)
-	}
-	if kw := strings.TrimSpace(c.Query("keyword")); kw != "" {
-		like := "%" + kw + "%"
-		q = q.Where("samples.user_text LIKE ? OR tools.name LIKE ?", like, like)
-	}
+	q := applySampleFilters(
+		s.db.Model(&model.Sample{}).Joins("LEFT JOIN tools ON tools.id = samples.tool_id"),
+		projectID, filters,
+	)
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		failInternal(c, err)
@@ -854,6 +938,126 @@ func (s *Server) batchReview(c *gin.Context) {
 		"action": in.Action, "total": len(in.IDs),
 		"success_count": successCount, "failed_count": len(in.IDs) - successCount,
 		"results": results,
+	})
+}
+
+// maxBatchReviewAll 是单次「全部通过/全部拒绝」的筛选命中上限，
+// 超过时要求用户先缩小筛选，避免一次误操作波及过多样本。
+const maxBatchReviewAll = 20000
+
+type batchReviewAllInput struct {
+	Action  string            `json:"action"` // approve / reject
+	Filters sampleFilterInput `json:"filters"`
+}
+
+// batchReviewAll 对当前筛选命中的全部样本（不限分页）批量通过或拒绝。
+// 通过规则与勾选批量通过一致：冲突或校验失败的样本跳过并计数报告；
+// 拒绝则全部置为 rejected。筛选口径与样本列表完全一致。
+func (s *Server) batchReviewAll(c *gin.Context) {
+	projectID, valid := parseID(c, "id")
+	if !valid {
+		return
+	}
+	if _, found := s.findProject(c, projectID); !found {
+		return
+	}
+	var in batchReviewAllInput
+	if err := c.ShouldBindJSON(&in); err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, "请求体不是合法 JSON", nil)
+		return
+	}
+	if in.Action != "approve" && in.Action != "reject" {
+		fail(c, http.StatusBadRequest, CodeBadRequest, "action 必须是 approve 或 reject", nil)
+		return
+	}
+	filters, err := in.Filters.parse()
+	if err != nil {
+		fail(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
+		return
+	}
+	// 与勾选批量审核一样，先刷新冲突标记，保证判定基于最新数据。
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		return refreshSampleFlags(tx, projectID)
+	}); err != nil {
+		failInternal(c, err)
+		return
+	}
+
+	// 只取判定所需的轻量字段；几千条一次查完，不逐条查询。
+	var rows []struct {
+		ID             uint
+		IsConflict     bool
+		ValidationJSON string
+	}
+	q := applySampleFilters(
+		s.db.Model(&model.Sample{}).Joins("LEFT JOIN tools ON tools.id = samples.tool_id"),
+		projectID, filters,
+	)
+	if err := q.Select("samples.id", "samples.is_conflict", "samples.validation_json").
+		Order("samples.id ASC").Limit(maxBatchReviewAll + 1).Find(&rows).Error; err != nil {
+		failInternal(c, err)
+		return
+	}
+	if len(rows) > maxBatchReviewAll {
+		fail(c, http.StatusBadRequest, CodeBadRequest,
+			fmt.Sprintf("当前筛选命中超过单次上限 %d 条，请先缩小筛选范围", maxBatchReviewAll), nil)
+		return
+	}
+
+	targetStatus := "approved"
+	if in.Action == "reject" {
+		targetStatus = "rejected"
+	}
+	eligible := make([]uint, 0, len(rows))
+	skippedConflict, skippedInvalid := 0, 0
+	for _, row := range rows {
+		if in.Action == "approve" {
+			var result validation.SampleValidation
+			_ = json.Unmarshal([]byte(row.ValidationJSON), &result)
+			if row.IsConflict || !result.Valid {
+				if row.IsConflict {
+					skippedConflict++
+				}
+				if !result.Valid {
+					skippedInvalid++
+				}
+				continue
+			}
+		}
+		eligible = append(eligible, row.ID)
+	}
+
+	// 分批 UPDATE 并放在一个事务里，几千条也是一次提交。
+	if len(eligible) > 0 {
+		err := s.db.Transaction(func(tx *gorm.DB) error {
+			const chunk = 500
+			for start := 0; start < len(eligible); start += chunk {
+				end := start + chunk
+				if end > len(eligible) {
+					end = len(eligible)
+				}
+				if err := tx.Model(&model.Sample{}).
+					Where("id IN ? AND project_id = ?", eligible[start:end], projectID).
+					Update("status", targetStatus).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			failInternal(c, err)
+			return
+		}
+	}
+
+	skipped := len(rows) - len(eligible)
+	ok(c, http.StatusOK, gin.H{
+		"action": in.Action, "total": len(rows),
+		"success_count": len(eligible), "skipped_count": skipped, "failed_count": 0,
+		"skipped_reasons": gin.H{
+			"conflict":          skippedConflict,
+			"validation_failed": skippedInvalid,
+		},
 	})
 }
 

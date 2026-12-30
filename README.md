@@ -301,7 +301,9 @@ Tools 页的「导出 JSON」同样可选两种格式，下载文件名带格式
 | POST | `/projects/{id}/samples` | 手动新建样本（保存即校验，完全重复返回冲突） |
 | PUT/DELETE | `/samples/{id}` | 编辑（重校验）/ 删除样本 |
 | POST | `/samples/{id}/validate` | 重新校验样本 |
-| POST | `/projects/{id}/samples/batch-review` | 批量 `approve`/`reject`/`revalidate`，逐条返回结果 |
+| POST | `/projects/{id}/samples/batch-review` | 批量 `approve`/`reject`/`revalidate`（勾选样本），逐条返回结果 |
+| POST | `/projects/{id}/samples/batch-review-all` | 全部通过/全部拒绝：按筛选条件作用于全部命中样本（不限分页，单次上限 20000 条），冲突/校验失败跳过并计数 |
+| POST | `/projects/{id}/samples/batch-delete` | 批量删除勾选样本，逐条返回结果 |
 | GET | `/projects/{id}/exports/preview` | 导出预览：可导出数、排除分类、Tool/语言分布 |
 | POST | `/projects/{id}/exports` | 创建数据集导出（`format`/`ratios`/`seed`/`tool_scope`） |
 | GET | `/projects/{id}/exports` | 导出历史列表 |

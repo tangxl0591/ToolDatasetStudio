@@ -93,6 +93,27 @@
           >
             批量删除（{{ selected.length }}）
           </el-button>
+          <span class="batch-divider">|</span>
+          <el-button
+            size="small"
+            type="success"
+            plain
+            :disabled="total === 0"
+            :loading="reviewingAll"
+            @click="batchAll('approve')"
+          >
+            全部通过（{{ total }}）
+          </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :disabled="total === 0"
+            :loading="reviewingAll"
+            @click="batchAll('reject')"
+          >
+            全部拒绝（{{ total }}）
+          </el-button>
           <span class="hint">冲突或校验失败的样本不能通过，批量结果会逐条说明。</span>
         </div>
         <SampleTable
@@ -141,6 +162,7 @@ import {
   sampleTypeLabels,
   type Project,
   type Sample,
+  type SampleFilters,
   type Tool,
 } from '@/api/client'
 import ProjectPicker from '@/components/ProjectPicker.vue'
@@ -159,6 +181,9 @@ const error = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
+const reviewingAll = ref(false)
+// 已查询的筛选快照：全部通过/拒绝按它执行，与列表 total 同口径。
+const appliedFilters = ref<SampleFilters>({})
 const editorVisible = ref(false)
 const editingSample = ref<Sample | null>(null)
 
@@ -190,19 +215,24 @@ async function loadCounts() {
   counts.value = next
 }
 
+function currentFilters(): SampleFilters {
+  return {
+    tool_id: filters.tool_id === '' ? undefined : filters.tool_id,
+    status: filters.status || undefined,
+    language: filters.language || undefined,
+    sample_type: filters.sample_type || undefined,
+    keyword: filters.keyword.trim() || undefined,
+    conflict: filters.conflict,
+  }
+}
+
 async function loadSamples() {
   if (!projectId.value) return
   loading.value = true
   error.value = ''
   try {
-    const list = await api.listSamples(projectId.value, page.value, pageSize.value, {
-      tool_id: filters.tool_id === '' ? undefined : filters.tool_id,
-      status: filters.status || undefined,
-      language: filters.language || undefined,
-      sample_type: filters.sample_type || undefined,
-      keyword: filters.keyword.trim() || undefined,
-      conflict: filters.conflict,
-    })
+    appliedFilters.value = currentFilters()
+    const list = await api.listSamples(projectId.value, page.value, pageSize.value, appliedFilters.value)
     samples.value = list.items
     total.value = list.total
     selected.value = []
@@ -324,6 +354,45 @@ async function batch(action: 'approve' | 'reject' | 'revalidate') {
   }
 }
 
+async function batchAll(action: 'approve' | 'reject') {
+  if (!projectId.value || total.value === 0) return
+  const label = action === 'approve' ? '全部通过' : '全部拒绝'
+  const note =
+    action === 'approve' ? '冲突或校验失败的样本将跳过。' : '筛选命中的样本将全部置为已拒绝。'
+  try {
+    await ElMessageBox.confirm(
+      `确定${label}当前筛选下的 ${total.value} 条样本吗？${note}`,
+      label,
+      { type: 'warning', confirmButtonText: label, cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  reviewingAll.value = true
+  try {
+    const result = await api.batchReviewAll(projectId.value, action, appliedFilters.value)
+    const reasons: string[] = []
+    if (result.skipped_reasons.conflict > 0) reasons.push(`冲突 ${result.skipped_reasons.conflict} 条`)
+    if (result.skipped_reasons.validation_failed > 0)
+      reasons.push(`校验失败 ${result.skipped_reasons.validation_failed} 条`)
+    const skippedText =
+      result.skipped_count > 0
+        ? `，跳过 ${result.skipped_count} 条${reasons.length ? `（${reasons.join('、')}）` : ''}`
+        : ''
+    if (result.failed_count > 0) {
+      ElMessage.warning(`${label}完成：成功 ${result.success_count} 条${skippedText}，失败 ${result.failed_count} 条`)
+    } else {
+      ElMessage.success(`${label}完成：成功 ${result.success_count} 条${skippedText}`)
+    }
+    page.value = 1
+    await refreshAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.displayText() : `${label}失败`)
+  } finally {
+    reviewingAll.value = false
+  }
+}
+
 async function batchDelete() {
   if (!projectId.value || selected.value.length === 0) return
   try {
@@ -395,6 +464,9 @@ async function batchDelete() {
   margin-bottom: 12px;
   color: #606266;
   flex-wrap: wrap;
+}
+.batch-divider {
+  color: #dcdfe6;
 }
 .hint {
   color: #909399;
