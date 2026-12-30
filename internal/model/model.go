@@ -47,8 +47,8 @@ type GenerationTask struct {
 	ErrorSummary   string `gorm:"type:text" json:"error_summary"`
 	// 最近一批 AI 调用的完成时间/耗时/成功数，供前端显示「AI 是否在回复」。
 	LastBatchAt         *time.Time `json:"last_batch_at"`
-	LastBatchDurationMs int64      `gorm:"not null" json:"last_batch_duration_ms"`
-	LastBatchSuccess    int        `gorm:"not null" json:"last_batch_success"`
+	LastBatchDurationMs int64      `gorm:"not null;default:0" json:"last_batch_duration_ms"`
+	LastBatchSuccess    int        `gorm:"not null;default:0" json:"last_batch_success"`
 	StartedAt           *time.Time `json:"started_at"`
 	FinishedAt          *time.Time `json:"finished_at"`
 	CreatedAt           time.Time  `json:"created_at"`
