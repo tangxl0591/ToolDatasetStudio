@@ -75,7 +75,7 @@
             type="warning"
             :closable="false"
             show-icon
-            title="暂无可导出样本，请先到「数据生成」生成样本，再到「数据审核」审核通过。"
+            title="暂无可导出样本，请先到「数据生成」生成样本，再到「样本管理」审核通过。"
             class="block"
           />
           <el-descriptions :column="4" border>

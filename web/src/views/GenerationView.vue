@@ -117,8 +117,7 @@
             <el-button type="primary" :loading="generating" :disabled="!projectId || aiRunning || templateTotalTarget > maxTarget" @click="generate">
               开始模板生成
             </el-button>
-            <el-button :disabled="!projectId" @click="goSamples">查看样本</el-button>
-            <el-button :disabled="!projectId" @click="goReview">去审核</el-button>
+            <el-button :disabled="!projectId" @click="goReview">去审核样本</el-button>
           </el-form-item>
         </el-form>
       </el-card>
@@ -252,7 +251,6 @@
           停止生成
         </el-button>
         <el-button type="primary" @click="goReview">去审核生成的样本</el-button>
-        <el-button @click="goSamples">在样本管理中查看</el-button>
         <el-button
           v-if="task.config.source === 'ai' && task.status !== 'running' && task.status !== 'completed'"
           :loading="aiRunning"
@@ -707,11 +705,12 @@ async function retryAI() {
   }
 }
 
-function goSamples() {
-  if (projectId.value) router.push({ path: '/samples', query: { projectId: projectId.value } })
-}
 function goReview() {
-  if (projectId.value) router.push({ path: '/review', query: { projectId: projectId.value } })
+  if (projectId.value)
+    router.push({
+      path: '/samples',
+      query: { projectId: projectId.value, status: 'pending_review' },
+    })
 }
 
 onMounted(() => {

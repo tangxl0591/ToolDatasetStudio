@@ -14,13 +14,25 @@
     </el-empty>
 
     <template v-else>
+      <div class="stats-line">
+        <span>总数 <b>{{ counts.total ?? 0 }}</b></span>
+        <span>待审核 <b>{{ counts.pending_review ?? 0 }}</b></span>
+        <span>已通过 <b>{{ counts.approved ?? 0 }}</b></span>
+        <span>已拒绝 <b>{{ counts.rejected ?? 0 }}</b></span>
+        <span>草稿 <b>{{ counts.draft ?? 0 }}</b></span>
+        <span :class="{ 'stat-conflict': (counts.conflict ?? 0) > 0 }">
+          冲突 <b>{{ counts.conflict ?? 0 }}</b>
+        </span>
+      </div>
+
       <el-card shadow="never" class="block">
         <div class="filters">
           <el-select v-model="filters.tool_id" placeholder="全部 Tool" clearable style="width: 210px">
             <el-option label="负样本（无 Tool）" value="none" />
             <el-option v-for="tool in tools" :key="tool.id" :label="tool.name" :value="tool.id" />
           </el-select>
-          <el-select v-model="filters.status" placeholder="全部状态" clearable style="width: 140px">
+          <el-select v-model="filters.status" style="width: 140px" @change="search">
+            <el-option label="全部状态" value="" />
             <el-option v-for="(label, value) in statusLabels" :key="value" :label="label" :value="value" />
           </el-select>
           <el-select v-model="filters.language" placeholder="全部语言" clearable style="width: 130px">
@@ -95,11 +107,13 @@
         <SampleTable
           :samples="samples"
           :loading="loading"
-          empty-text="暂无样本，可到「数据生成」页用模板生成，或手动新建"
+          review-actions
+          empty-text="当前筛选下暂无样本，可到「数据生成」页生成，或手动新建"
           @selection-change="selected = $event"
           @edit="openEdit"
           @delete="confirmDelete"
           @validate="validateOne"
+          @review="reviewOne"
         />
         <el-pagination
           v-model:current-page="page"
@@ -120,13 +134,14 @@
       :project-id="projectId"
       :tools="tools"
       :sample="editingSample"
-      @saved="loadSamples"
+      @saved="refreshAll"
     />
   </div>
 </template>
 
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   api,
@@ -144,6 +159,7 @@ import ProjectPicker from '@/components/ProjectPicker.vue'
 import SampleEditorDialog from '@/components/SampleEditorDialog.vue'
 import SampleTable from '@/components/SampleTable.vue'
 
+const route = useRoute()
 const projectId = ref<number | null>(null)
 const projects = ref<Project[]>([])
 const projectsLoaded = ref(false)
@@ -155,6 +171,7 @@ const error = ref('')
 const page = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
+const counts = ref<Record<string, number>>({})
 const reviewingAll = ref(false)
 // 已查询的筛选快照：全部通过/拒绝按它执行，与列表 total 同口径。
 const appliedFilters = ref<SampleFilters>({})
@@ -163,7 +180,7 @@ const editingSample = ref<Sample | null>(null)
 
 const filters = reactive({
   tool_id: '' as number | string,
-  status: '',
+  status: typeof route.query.status === 'string' ? route.query.status : 'pending_review',
   language: '',
   source: '',
   sample_type: '',
@@ -192,6 +209,28 @@ function currentFilters(): SampleFilters {
   }
 }
 
+async function loadCounts() {
+  if (!projectId.value) return
+  // 用列表接口 total 统计：各状态 + 冲突 + 总数（pageSize=1 只取 total）。
+  const statuses = ['pending_review', 'approved', 'rejected', 'draft', 'validated']
+  const results = await Promise.all([
+    ...statuses.map((status) => api.listSamples(projectId.value!, 1, 1, { status })),
+    api.listSamples(projectId.value!, 1, 1, { conflict: true }),
+    api.listSamples(projectId.value!, 1, 1, {}),
+  ])
+  const next: Record<string, number> = {}
+  statuses.forEach((status, i) => {
+    next[status] = results[i].total
+  })
+  next.conflict = results[statuses.length].total
+  next.total = results[statuses.length + 1].total
+  counts.value = next
+}
+
+async function refreshAll() {
+  await Promise.all([loadSamples(), loadCounts()])
+}
+
 async function loadSamples() {
   if (!projectId.value) return
   loading.value = true
@@ -212,7 +251,7 @@ async function loadSamples() {
 watch(projectId, async () => {
   page.value = 1
   await loadTools()
-  await loadSamples()
+  await refreshAll()
 })
 
 function search() {
@@ -254,7 +293,7 @@ async function confirmDelete(row: Sample) {
   try {
     await api.deleteSample(row.id)
     ElMessage.success('样本已删除')
-    await loadSamples()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '删除失败')
   }
@@ -265,9 +304,36 @@ async function validateOne(row: Sample) {
     const result = await api.validateSample(row.id)
     if (result.validation.valid) ElMessage.success('校验通过')
     else ElMessage.warning('校验未通过，请查看校验结果')
-    await loadSamples()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '校验失败')
+  }
+}
+
+async function reviewOne(action: 'approve' | 'reject', row: Sample) {
+  if (!projectId.value) return
+  if (action === 'reject') {
+    try {
+      await ElMessageBox.confirm(`确定拒绝样本「${row.user_text}」吗？`, '拒绝样本', {
+        type: 'warning',
+        confirmButtonText: '拒绝',
+        cancelButtonText: '取消',
+      })
+    } catch {
+      return
+    }
+  }
+  try {
+    const result = await api.batchReview(projectId.value, [row.id], action)
+    const item = result.results[0]
+    if (item?.success) {
+      ElMessage.success(action === 'approve' ? '样本已通过' : '样本已拒绝')
+    } else {
+      ElMessage.warning(item?.error ?? '操作失败')
+    }
+    await refreshAll()
+  } catch (e) {
+    ElMessage.error(e instanceof ApiError ? e.displayText() : '操作失败')
   }
 }
 
@@ -299,7 +365,7 @@ async function batch(action: 'approve' | 'reject' | 'revalidate') {
           failed.map((r) => `#${r.id} ${r.error}`).join('；'),
       )
     }
-    await loadSamples()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '批量操作失败')
   }
@@ -336,7 +402,7 @@ async function batchAll(action: 'approve' | 'reject') {
       ElMessage.success(`${label}完成：成功 ${result.success_count} 条${skippedText}`)
     }
     page.value = 1
-    await loadSamples()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : `${label}失败`)
   } finally {
@@ -369,7 +435,7 @@ async function batchDelete() {
           failed.map((r) => `#${r.id} ${r.error}`).join('；'),
       )
     }
-    await loadSamples()
+    await refreshAll()
   } catch (e) {
     ElMessage.error(e instanceof ApiError ? e.displayText() : '批量删除失败')
   }
@@ -397,6 +463,22 @@ async function batchDelete() {
 }
 .block {
   margin-bottom: 16px;
+}
+.stats-line {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  color: #606266;
+  font-size: 14px;
+}
+.stats-line b {
+  color: #303133;
+  font-size: 16px;
+}
+.stat-conflict,
+.stat-conflict b {
+  color: #f56c6c;
 }
 .filters {
   display: flex;
