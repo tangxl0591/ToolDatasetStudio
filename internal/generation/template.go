@@ -494,12 +494,36 @@ func domainByType(p paramInfo) []any {
 		if itemSchema != nil {
 			item := paramInfo{Name: p.Name, ToolName: p.ToolName, Schema: itemSchema}
 			if vals := domainFor(item); len(vals) > 0 {
-				return []any{[]any{}, []any{vals[0]}}
+				out := []any{[]any{}, []any{vals[0]}}
+				if len(vals) > 1 {
+					out = append(out, []any{vals[0], vals[1]})
+				}
+				return out
 			}
 		}
 		return []any{[]any{}}
 	case "object":
-		return []any{map[string]any{}}
+		// 自由键值对象（如 content_update.values）不能全是空对象，
+		// 否则模型学到的是永远输出 {}。给出几组语义合理的键值对轮换。
+		if props, ok := schema["properties"].(map[string]any); ok && len(props) > 0 {
+			obj := map[string]any{}
+			for name, raw := range props {
+				if sub, ok := raw.(map[string]any); ok {
+					if vals := domainFor(paramInfo{Name: name, ToolName: p.ToolName, Schema: sub}); len(vals) > 0 {
+						obj[name] = vals[0]
+					}
+				}
+			}
+			if len(obj) > 0 {
+				return []any{obj}
+			}
+		}
+		return []any{
+			map[string]any{"status": json.Number("1")},
+			map[string]any{"name": "warehouse_item", "quantity": json.Number("10")},
+			map[string]any{"enabled": true},
+			map[string]any{"remark": "checked", "count": json.Number("3")},
+		}
 	default:
 		if examples, ok := schema["examples"].([]any); ok && len(examples) > 0 {
 			return examples
@@ -623,62 +647,72 @@ func stringPool(p paramInfo) []string {
 	tool := strings.ToLower(p.ToolName)
 	switch {
 	case tok["bssid"] || (tok["mac"] && !strings.Contains(name, "random")):
-		return []string{"AA:BB:CC:DD:EE:FF", "02:1A:2B:3C:4D:5E", "5C:3C:27:8A:19:F0"}
+		return []string{"AA:BB:CC:DD:EE:FF", "02:1A:2B:3C:4D:5E", "5C:3C:27:8A:19:F0", "8C:3B:AD:12:34:56", "F4:92:BF:0A:1B:2C", "00:1E:58:9A:BC:DE", "3C:7A:9F:44:55:66", "D8:07:B6:77:88:99"}
 	case tok["passphrase"] || tok["password"] || tok["passwd"] || tok["secret"]:
-		return []string{"password123", "WifiPass2024", "warehouse888", "Pda@2024wifi"}
+		return []string{"password123", "WifiPass2024", "warehouse888", "Pda@2024wifi", "StoreNet#2025", "scanner@123", "OfficePass88", "wh2026pass"}
 	case tok["pin"]:
 		return []string{"123456", "888888", "202401"}
 	case tok["permission"]:
 		return []string{"android.permission.CAMERA", "android.permission.ACCESS_FINE_LOCATION",
-			"android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.BLUETOOTH_CONNECT"}
+			"android.permission.WRITE_EXTERNAL_STORAGE", "android.permission.BLUETOOTH_CONNECT",
+			"android.permission.RECORD_AUDIO", "android.permission.READ_EXTERNAL_STORAGE",
+			"android.permission.ACCESS_COARSE_LOCATION", "android.permission.POST_NOTIFICATIONS"}
 	case name == "package_or_component":
-		return []string{"com.example.app", "com.newland.pda",
-			"com.example.app/com.example.app.MainActivity"}
+		return []string{"com.example.app", "com.newland.pda", "org.example.scanner", "com.example.warehouse",
+			"com.example.app/com.example.app.MainActivity", "com.newland.pda/com.newland.pda.HomeActivity",
+			"org.example.scanner/org.example.scanner.ScanService", "com.example.inventory"}
 	case tok["package"]:
-		return []string{"com.example.app", "com.newland.pda", "org.example.scanner", "com.example.warehouse"}
+		return []string{"com.example.app", "com.newland.pda", "org.example.scanner", "com.example.warehouse", "com.example.inventory", "com.example.logistics", "org.example.pos", "com.example.stock"}
 	case tok["component"]:
 		return []string{"com.example.app/com.example.app.MainActivity",
 			"com.newland.pda/com.newland.pda.HomeActivity",
-			"org.example.scanner/org.example.scanner.ScanService"}
+			"org.example.scanner/org.example.scanner.ScanService",
+			"com.example.warehouse/com.example.warehouse.SyncService",
+			"com.example.inventory/com.example.inventory.MainActivity",
+			"org.example.pos/org.example.pos.PayActivity"}
 	case tok["apk"] && tok["path"]:
 		return []string{"/sdcard/Download/app.apk", "/sdcard/Download/pda-update.apk",
-			"/data/local/tmp/update.apk"}
+			"/data/local/tmp/update.apk", "/sdcard/Download/scanner_v3.apk",
+			"/sdcard/Download/warehouse-2.1.apk", "/data/local/tmp/patch_2026.apk"}
 	case tok["apk"]:
-		return []string{"app_update_01", "pda_scanner_v2", "warehouse_app"}
+		return []string{"app_update_01", "pda_scanner_v2", "warehouse_app", "inventory_v3", "pos_client", "logistics_tool", "stock_checker", "delivery_app"}
 	case tok["path"] || tok["file"] || tok["dir"] || tok["directory"] || tok["folder"]:
 		switch {
 		case strings.Contains(tool, "screenshot"):
-			return []string{"/sdcard/Pictures/screenshot.png", "/sdcard/Download/screen.png"}
+			return []string{"/sdcard/Pictures/screenshot.png", "/sdcard/Download/screen.png", "/sdcard/Pictures/capture_01.png", "/sdcard/Download/shot_2026.png"}
 		case strings.Contains(tool, "record"):
-			return []string{"/sdcard/Movies/screen_record.mp4", "/sdcard/Download/record.mp4"}
+			return []string{"/sdcard/Movies/screen_record.mp4", "/sdcard/Download/record.mp4", "/sdcard/Movies/record_01.mp4", "/sdcard/Download/capture.mp4"}
 		default:
 			return []string{"/sdcard/Download/export.json", "/sdcard/Download/data.txt",
-				"/data/local/tmp/file.bin"}
+				"/data/local/tmp/file.bin", "/sdcard/Download/report.csv",
+				"/sdcard/Documents/inventory.xlsx", "/data/local/tmp/backup.zip"}
 		}
 	case tok["uri"]:
 		return []string{"content://com.example.provider/items",
-			"content://settings/system", "content://com.newland.pda/records"}
+			"content://settings/system", "content://com.newland.pda/records",
+			"content://com.example.warehouse/stock", "content://settings/global",
+			"content://org.example.scanner/history"}
 	case tok["url"]:
-		return []string{"https://example.com/api", "https://example.com/download/update.json"}
+		return []string{"https://example.com/api", "https://example.com/download/update.json", "https://example.org/sync", "https://example.net/config.json"}
 	case tok["ip"]:
-		return []string{"192.168.1.100", "10.0.0.8", "172.16.0.20"}
+		return []string{"192.168.1.100", "10.0.0.8", "172.16.0.20", "192.168.0.50", "10.10.1.25", "172.20.0.9"}
 	case tok["ssid"] || (tok["network"] && tok["name"]) || tok["wifi"]:
-		return []string{"OfficeWiFi", "HomeWiFi", "Warehouse-5G"}
+		return []string{"OfficeWiFi", "HomeWiFi", "Warehouse-5G", "StoreNet", "PDA-Net", "LogisticsWiFi", "Factory-2.4G", "GuestWiFi", "仓库网络", "门店WiFi"}
 	case tok["user"] && tok["name"], name == "username":
-		return []string{"operator01", "picker02", "warehouse_user"}
+		return []string{"operator01", "picker02", "warehouse_user", "cashier03", "manager01", "inspector02", "driver05", "clerk01"}
 	case tok["key"]:
 		switch {
 		case strings.Contains(tool, "media"):
 			return []string{"play_pause", "next", "previous", "stop"}
 		case strings.Contains(tool, "raw_setting") || strings.Contains(tool, "setting"):
-			return []string{"screen_brightness", "wifi_on", "bluetooth_on", "stay_on_while_plugged_in"}
+			return []string{"screen_brightness", "wifi_on", "bluetooth_on", "stay_on_while_plugged_in", "screen_off_timeout", "auto_time", "volume_ring", "airplane_mode_on"}
 		default: // press_key 等按键类
 			return []string{"HOME", "BACK", "RECENT", "VOLUME_UP", "VOLUME_DOWN", "POWER"}
 		}
 	case tok["property"]:
-		return []string{"persist.sys.timezone", "ro.product.model", "persist.vendor.scanner.mode"}
+		return []string{"persist.sys.timezone", "ro.product.model", "persist.vendor.scanner.mode", "persist.sys.locale", "ro.build.version.release", "persist.vendor.wifi.mode"}
 	case tok["operation"]:
-		return []string{"android:camera", "android:record_audio", "android:fine_location"}
+		return []string{"android:camera", "android:record_audio", "android:fine_location", "android:coarse_location", "android:write_external_storage", "android:bluetooth_connect"}
 	case tok["message"]:
 		switch {
 		case strings.Contains(tool, "clarification"):
@@ -689,32 +723,43 @@ func stringPool(p paramInfo) []string {
 			return []string{"操作已完成。", "请确认后重试。"}
 		}
 	case tok["where"]:
-		return []string{"_id = 1", "name LIKE ?", "status = 0"}
+		return []string{"_id = 1", "name LIKE ?", "status = 0", "quantity > 10", "updated_at > 0", "category = ?"}
 	case tok["projection"]:
-		return []string{"name,size", "_id,name", "name,modified_date"}
+		return []string{"name,size", "_id,name", "name,modified_date", "_id,name,quantity", "name,category", "_id,status"}
 	case tok["device"] || tok["serial"]:
-		return []string{"PDA-001", "PDA-002"}
+		return []string{"PDA-001", "PDA-002", "PDA-108", "TERM-205", "DEV-3301"}
 	case tok["id"]:
 		// 字符串型 ID 多为小写标识（apk_id/intent_id/service_id 等），
 		// 不能用 PDA-001 这类大写带连字符的值，会违反小写 pattern。
 		switch {
 		case strings.Contains(name, "intent"):
-			return []string{"intent_open_settings", "intent_scan_barcode", "intent_sync_data"}
+			return []string{"intent_open_settings", "intent_scan_barcode", "intent_sync_data", "intent_print_label", "intent_check_stock", "intent_upload_log"}
 		case strings.Contains(name, "service"):
-			return []string{"service_sync", "service_scanner", "service_upload"}
+			return []string{"service_sync", "service_scanner", "service_upload", "service_print", "service_backup", "service_monitor"}
 		default:
-			return []string{"item_001", "record_2024_01", "task_alpha"}
+			return []string{"item_001", "record_2024_01", "task_alpha", "order_8821", "batch_2026", "task_beta"}
 		}
 	case tok["mode"]:
 		return []string{"auto", "manual"}
 	case tok["name"]:
-		return []string{"device-01", "scanner-01"}
+		return []string{"device-01", "scanner-01", "pda-warehouse-3", "terminal-08", "store-device-2"}
 	case tok["code"] || tok["barcode"]:
-		return []string{"6901234567890", "ABC12345"}
+		return []string{"6901234567890", "ABC12345", "6912345678901", "SKU-2026-001", "QR998877"}
 	case tok["value"]:
 		return []string{"1", "0", "auto"}
+	case tok["text"] || tok["content"] || tok["input"]:
+		// input_text.text 这类自由文本不能只有 test/example，
+		// 否则模型会把 test 当固定输出而不是抄用户说的内容。
+		return []string{"你好", "仓库盘点", "hello world", "订单已确认", "请扫描条码",
+			"stock check", "A区3号货架", "delivery note", "已签收", "scan complete"}
+	case tok["keyword"] || tok["query"] || tok["search"]:
+		return []string{"scanner", "warehouse", "inventory", "pos", "logistics", "stock", "delivery", "printer"}
+	case tok["host"] || tok["hostname"]:
+		return []string{"proxy.example.com", "192.168.1.10", "10.0.0.5", "gateway.example.org", "172.16.0.1", "proxy.warehouse.local"}
+	case tok["tag"]:
+		return []string{"WifiService", "ActivityManager", "ScannerService", "SystemServer", "BluetoothAdapter", "PowerManager"}
 	default:
-		return []string{"test", "example"}
+		return []string{"test", "example", "sample_value", "demo_item"}
 	}
 }
 
